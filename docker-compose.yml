@@ -1,0 +1,67 @@
+services:
+  postgres:
+    # 普通 postgres:16-alpine —— 不依赖 pgvector。
+    # 检索走「进程内 BM25（词法）+ 可选向量余弦」，不需要任何扩展，
+    # 断网环境不用额外拉镜像、不用编译 C 扩展。
+    image: postgres:16-alpine
+    container_name: bok-postgres
+    environment:
+      POSTGRES_DB: bok
+      POSTGRES_USER: bok
+      POSTGRES_PASSWORD: bok
+    ports:
+      # 只绑回环：compose 内部走服务名，本机 dev 才从宿主连
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5540}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bok -d bok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # 后端 API（Nest，tsc → node）。
+  # 浏览器不直接访问它——只经 nginx 同源反代到 /api/*，因此不映射宿主端口。
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    container_name: bok-server
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://bok:bok@postgres:5432/bok
+      EMBEDDING_MODEL_DIR: /app/models
+      SERVER_PORT: 3001
+      # 模型文件挂在只读卷上：23MB 且属可替换资产，不该烘进镜像
+      NODE_ENV: production
+    volumes:
+      - ./models:/app/models:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e 'fetch(\"http://127.0.0.1:3001/api/health\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  # 前端：静态文件 + API 反代。这是唯一对外暴露的端口。
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: bok-web
+    depends_on:
+      server:
+        condition: service_started
+    ports:
+      - "${APP_HOST_PORT:-3000}:80"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

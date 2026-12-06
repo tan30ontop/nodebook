@@ -1,0 +1,107 @@
+// 知识之书 数据模型
+//
+// 设计要点（与 zhilu-weima 的差异见 docs/设计决策.md）：
+//   - 三层结构：Book → Document（章节树）→ Chunk（切片）
+//   - zhilu 的 F/S/P 业务分层不适用：书没有「证据层」概念，全部切片都要能被检索
+//   - Chunk.kind 区分 text / code / table —— 技术书 60% 是代码，这个字段决定前端怎么渲染
+
+// 用 prisma-client-js 而非 Prisma 7 的新 prisma-client generator：
+// 后者的产物里含 `import.meta.url`，在 CJS（本项目 tsc 输出 commonjs）下是非法语法，
+// 运行时直接 `exports is not defined in ES module scope`。
+// 本项目的运行形态是 `node dist/main.js`（CJS），故必须用旧 generator。
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// 一本书。slug 是稳定标识（URL / 命令行参数），title 是展示名。
+model Book {
+  id        String   @id @default(cuid())
+  /// 稳定标识，小写短横线：`effective-java`
+  slug      String   @unique
+  title     String
+  author    String?
+  edition   String?
+  isbn      String?
+  publisher String?
+  /// 全书字符数（导入时统计，用于展示与估算）
+  totalChars Int     @default(0)
+  createdAt DateTime @default(now())
+
+  documents Document[]
+
+  @@index([slug])
+}
+
+/// 章节节点 = 引用锚点。`code` 是书里印的编号（`3.2` / `A.1`）。
+model Document {
+  id      String @id @default(cuid())
+  bookId  String
+  book    Book   @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  /// 书内编号，同一本书内唯一
+  code    String
+  /// chapter / section / appendix
+  kind    String
+  /// 本节标题（不含编号）
+  title   String
+  /// 标题链，根到本节点：["第3章 类与接口", "3.2 复合优先于继承"]
+  path    String[]
+  /// 标题层级：1=章、2=节、3=小节
+  depth   Int
+  /// 正文起始字符在全书中的偏移
+  charOffset Int    @default(0)
+  createdAt DateTime @default(now())
+
+  chunks Chunk[]
+
+  @@unique([bookId, code])
+  @@index([bookId])
+  @@index([code])
+}
+
+/// 检索单元。
+model Chunk {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content    String
+  /// text / code / table
+  kind       String   @default("text")
+  /// 代码块的语言标记（kind=code 时有值）
+  lang       String?
+  /// 章节内序号
+  ordinal    Int      @default(0)
+  /// 向量（bge-small-zh-v1.5 为 512 维）。
+  /// **切换 embedding 模型必须全量重嵌入**：不同模型的向量空间不可混用。
+  /// 用原生 double precision[] 而非 jsonb：Prisma 直达 number[]，省一次 JSON.parse。
+  embedding  Float[]
+  createdAt  DateTime @default(now())
+
+  @@index([documentId])
+  @@index([kind])
+}
+
+// ===== 用户与认证（极简） =====
+
+model User {
+  id           String    @id @default(cuid())
+  username     String    @unique
+  passwordHash String
+  role         String    @default("user")
+  createdAt    DateTime  @default(now())
+  sessions     Session[]
+}
+
+/// 会话：token 作主键，查 token O(1)；跨重启保留登录态。
+model Session {
+  token     String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}

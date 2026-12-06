@@ -1,0 +1,4 @@
+[install]
+# 离线优先：从 ~/.bun/install/cache 取包，不回源
+registry = "https://registry.npmmirror.com"
+cache = true

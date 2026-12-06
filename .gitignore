@@ -1,0 +1,33 @@
+# 依赖
+node_modules/
+.bun/
+
+# 构建产物
+dist/
+.next/
+out/
+*.tsbuildinfo
+
+# 数据库
+pgdata/
+
+# 模型资产（23MB，不入 git；用 node scripts/fetch-model.mjs 或从已有环境拷贝）
+models/
+
+# 环境变量
+.env
+.env.local
+
+# 日志
+*.log
+build.log
+
+# 临时文件
+.DS_Store
+*.swp
+
+# 本地书库（导入用的源文件，按需保留）
+books/
+
+# 本地验证脚本输出
+*.log

@@ -1,0 +1,20 @@
+{
+  "name": "@bok/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "知识之书 全端共享契约（类型 / 枚举 / DTO），唯一契约源",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "type-check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.6.4"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

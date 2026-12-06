@@ -1,0 +1,65 @@
+# 后端镜像：Nest 编译产物 + 运行期依赖
+#
+# 注意几个坑（zhilu-weima 部署时踩过，这里预先规避）：
+#   1. 不能只拷 dist/ —— prisma 与 @prisma/client 的运行时文件在 node_modules 里
+#   2. 不能用 bun 跑 main.js —— Bun 不实现 emitDecoratorMetadata，Nest 起不来
+#   3. 运行层必须装 openssl —— prisma 要读 libssl 版本
+#   4. 不用 npx/bunx 跑 prisma migrate —— 找不到包时会尝试联网，断网环境卡死
+
+FROM node:22-slim AS deps
+WORKDIR /app
+
+# bun 只用于装依赖与跑 TS 脚本
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip \
+    && curl -fsSL https://bun.sh/install | bash \
+    && mv /root/.bun/bin/bun /usr/local/bin/bun \
+    && apt-get purge -y curl unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+COPY package.json bun.lock ./
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+COPY packages/contracts/package.json packages/contracts/
+
+RUN bun install --frozen-lockfile
+
+# ===== 构建 =====
+FROM deps AS build
+WORKDIR /app
+COPY . .
+RUN bun run build:contracts
+RUN cd apps/server && bunx prisma generate
+RUN cd apps/server && /app/node_modules/.bin/tsc -p tsconfig.json
+
+# ===== 运行 =====
+FROM node:22-slim AS runtime
+WORKDIR /app
+
+# prisma 要读 libssl；tini 管信号
+RUN apt-get update && apt-get install -y --no-install-recommends openssl tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# bun 二进制：entrypoint 里跑的是 TS 脚本（migrate / seed），node 跑不了
+COPY --from=deps /usr/local/bin/bun /usr/local/bin/bun
+
+# 依赖：整拷，因为 bun workspace 布局下根 node_modules 只有 .bun store，
+# 真实依赖在 apps/*/node_modules 里
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/apps/server/node_modules ./apps/server/node_modules
+
+COPY --from=build /app/apps/server/dist ./apps/server/dist
+COPY --from=build /app/apps/server/prisma ./apps/server/prisma
+COPY --from=build /app/apps/server/prisma.config.ts ./apps/server/prisma.config.ts
+COPY --from=build /app/apps/server/package.json ./apps/server/package.json
+COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
+COPY --from=build /app/packages/contracts/package.json ./packages/contracts/package.json
+
+COPY apps/server/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+WORKDIR /app/apps/server
+ENV NODE_ENV=production
+ENV SERVER_PORT=3001
+EXPOSE 3001
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["node", "dist/main.js"]
