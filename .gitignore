@@ -11,8 +11,10 @@ out/
 # 数据库
 pgdata/
 
-# 模型资产（23MB，不入 git；用 node scripts/fetch-model.mjs 或从已有环境拷贝）
-models/
+# 模型资产入库（24MB）：本项目定位是断网自包含，
+# clone 下来就应该能跑，不该再多一步「去哪下模型」。
+# 若能接受仓库体积，可把下面这行取消注释改回不入库。
+# models/
 
 # 环境变量
 .env
@@ -31,3 +33,12 @@ books/
 
 # 本地验证脚本输出
 *.log
+
+# 探针编译产物（源码入库，二进制不入库；用 native/probe/Makefile 或直接 gcc）
+native/probe/ort_version
+native/probe/ort_layout
+native/probe/ort_swap
+native/probe/ort_index
+native/probe/ort_dump
+native/probe/ort_run
+native/probe/bert

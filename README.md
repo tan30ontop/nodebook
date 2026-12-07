@@ -167,7 +167,10 @@ pg_trgm 按 3 字符切 gram。中文短句切不出足够 gram，长句两边�
 | 部署形态 | 模型文件 | 检索通道 | 体积 |
 |---|---|---|---|
 | U 盘便携版 | 不带 | 仅词法 | 最小 |
-| 完整版 | bge-small-zh（24MB） | 词法 + 向量 | +24MB |
+| 完整版 | bge-small-zh（24MB）+ ORT（26MB） | 词法 + 向量 | +50MB |
+
+**向量通道已实测跑通，且不需要网络、不需要 npm 包**——
+直接调本地 `libonnxruntime.so`，用 `koffi` 做 FFI。详见 [`docs/本地推理.md`](docs/本地推理.md)。
 
 `GET /api/health/capabilities` 会如实告知当前走哪条路。
 
@@ -238,5 +241,6 @@ cd apps/server && bun scripts/smoke-retrieve.ts
 
 - **中文分词是 bigram**，不是真正的分词。对术语密集的技术书效果很好，对长句语义的理解不如真分词器。换 jieba/zhparser 需要多一个运行时或编译扩展，断网环境成本不划算。
 - **同义词无能为力**：「互斥」搜不到「synchronized」。这是词法通道的天花板，需要向量通道补。
-- **向量通道在本次开发环境未实跑**：`@huggingface/transformers` 和 `onnxruntime-node` 无法离线安装。代码路径完整（probe / warmup / 降级），但 bge-small-zh 的实际推理未经实测。接上网络后跑 `bun run smoke:embed` 验证。
+- **本地推理只测过 Linux x64**：Windows 需要对应的 `libonnxruntime.dll` 与重新编译的 `bok_embed.dll`（见 docs/本地推理.md 末尾）。
+- **WordPiece 是自实现**：覆盖了 bge-small-zh 的实际需求（中文单字切 + 英文子词），但不是通用 BERT 分词器的完整实现（未处理 accent stripping、Unicode 归一化的全部边界）。
 - **单机单进程**：索引在内存里，多实例会各持一份。当前规模不需要分布式。

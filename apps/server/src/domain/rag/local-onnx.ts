@@ -1,0 +1,184 @@
+/**
+ * 本地 ONNX 推理绑定（koffi FFI → native/libbok_embed.so）
+ *
+ * ## 这是什么
+ *
+ * 绕过 npm 生态的 embedding 方案：直接调系统里已有的 libonnxruntime.so。
+ *
+ * ## 为什么这样做
+ *
+ * 目标环境断网，装不上 `onnxruntime-node` / `@huggingface/transformers`
+ * （两者都带预编译二进制，必须从网络拉）。
+ * 但机器上（sherpa-onnx 包里）有一个完整的 `libonnxruntime.so`，
+ * 它**没有 strip**，符号表里能查到 `OrtApis::CreateSession` 等内部函数的地址——
+ * 于是可以反查出 `OrtApi` 函数指针表的索引，不必依赖官方的 `onnxruntime_c_api.h`。
+ *
+ * 反查方法见 `native/probe/ort_dump.c`；索引结果写在 `native/src/bok_embed.c` 顶部。
+ *
+ * ## 为什么用 koffi 而不是 bun:ffi
+ *
+ * Nest 必须跑在 Node 上（Bun 不实现 emitDecoratorMetadata），
+ * 而 `bun:ffi` 只有 Bun 有。koffi 是 N-API 的 FFI 库，Node 与 Bun 都能用，
+ * 且它自带预编译的 koffi.node（@koromix/koffi-linux-x64），断网也能装。
+ *
+ * ## 平台限制
+ *
+ * `libonnxruntime.so` 是 Linux x64。Windows 需要对应的 DLL，
+ * 但 bok_embed.c 是纯 C、无平台相关代码，重新编译成 DLL 即可（见 docs/本地推理.md）。
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { env } from '../env';
+
+/** 模型输出维度 */
+export const EMBEDDING_DIM = 512;
+
+const MODEL_ID = 'onnx-community/bge-small-zh-v1.5-ONNX';
+
+export interface LocalRuntimeStatus {
+  available: boolean;
+  reason?: string;
+  modelPath?: string;
+  /** C 封装库路径（libbok_embed.so） */
+  libPath?: string;
+  /** ONNX Runtime 库路径（传给 bok_embed_init） */
+  ortPath?: string;
+}
+
+/** 仓库根：脚本 cwd 可能是 apps/server 或仓库根 */
+function repoRoot(): string {
+  const cwd = process.cwd();
+  // 从 apps/server 上溯两级；若已在根则直接用
+  if (fs.existsSync(path.join(cwd, 'native', 'libbok_embed.so'))) return cwd;
+  return path.resolve(cwd, '..', '..');
+}
+
+/** 检查本地推理能力（只查文件，不加载） */
+export function probeLocal(): LocalRuntimeStatus {
+  const modelDir = path.join(env.embeddingModelDir, MODEL_ID);
+  const modelPath = path.join(modelDir, 'onnx', 'model_quantized.onnx');
+  const dataPath = path.join(modelDir, 'onnx', 'model_quantized.onnx_data');
+  const tokPath = path.join(modelDir, 'tokenizer.json');
+
+  const root = repoRoot();
+  const libPath = path.join(root, 'native', 'libbok_embed.so');
+  const ortPath = path.join(root, 'native', 'libonnxruntime.so');
+
+  for (const [label, p] of [
+    ['模型', modelPath],
+    ['模型权重分片', dataPath],
+    ['分词器', tokPath],
+    ['C 封装库', libPath],
+    ['ORT 运行时', ortPath],
+  ] as const) {
+    if (!fs.existsSync(p)) {
+      return { available: false, reason: `${label}不存在：${p}`, modelPath, libPath, ortPath };
+    }
+  }
+
+  return { available: true, modelPath, libPath, ortPath };
+}
+
+// ===== koffi 绑定 =====
+
+/** koffi 的函数签名（避免 import 类型，koffi 自带 .d.ts 但这里只需最小面） */
+interface KoffiFn {
+  (...args: unknown[]): unknown;
+}
+interface KoffiModule {
+  load(path: string): Record<string, KoffiFn>;
+  types: Record<string, unknown>;
+  alloc(type: unknown, count?: number): Uint8Array;
+  decode(value: unknown, type: unknown): unknown;
+}
+
+let bound: {
+  init: KoffiFn;
+  run: KoffiFn;
+  dim: KoffiFn;
+  err: KoffiFn;
+  ortPath: string;
+  modelPath: string;
+} | null = null;
+
+let initError: string | null = null;
+let initialized = false;
+
+function ensureBound() {
+  if (bound) return bound;
+  if (initError) throw new Error(initError);
+
+  const status = probeLocal();
+  if (!status.available) {
+    initError = status.reason ?? '本地推理不可用';
+    throw new Error(initError);
+  }
+
+  try {
+    // 用 require 而不是 import：koffi 是 CJS 原生模块
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const koffi = require('koffi') as KoffiModule;
+
+    // koffi.load() 返回的是「库句柄」，函数必须用 lib.func(签名) 显式声明类型，
+    // 不能像 bun:ffi 那样直接取符号——直接取只能得到调用约定入口（cdecl/stdcall 等）。
+    const lib = koffi.load(status.libPath!) as unknown as {
+      func(decl: string): KoffiFn;
+    };
+
+    const init = lib.func('int bok_embed_init(const char* libpath, const char* model)');
+    const run = lib.func('int bok_embed_run(int32_t* ids, int n, float* out, int useCls)');
+    const dim = lib.func('int bok_embed_dim()');
+    const err = lib.func('const char* bok_embed_error()');
+
+    // 必须传 ORT 库的绝对路径——dlopen 只有带 '/' 才按路径解析
+    const rc = Number(init(status.ortPath!, status.modelPath!));
+    if (rc !== 0) {
+      initError = `初始化失败：${String(err())}`;
+      throw new Error(initError);
+    }
+
+    initialized = true;
+    bound = {
+      init,
+      run,
+      dim,
+      err,
+      ortPath: status.ortPath!,
+      modelPath: status.modelPath!,
+    };
+    return bound;
+  } catch (e) {
+    initError = e instanceof Error ? e.message : String(e);
+    throw new Error(initError);
+  }
+}
+
+/** 是否已成功初始化（不触发加载） */
+export function isReady(): boolean {
+  return initialized;
+}
+
+/** 预热的错误原因 */
+export function failureReason(): string | undefined {
+  return initError ?? undefined;
+}
+
+/**
+ * token ids → 512 维向量（已 L2 归一化）。
+ *
+ * 分词交给调用方（WordPieceTokenizer），这里只做推理。
+ */
+export async function embedIds(inputIds: number[]): Promise<number[]> {
+  const b = ensureBound();
+
+  const ids = Int32Array.from(inputIds);
+  const out = new Float32Array(EMBEDDING_DIM);
+
+  const rc = Number(b.run(ids, ids.length, out, 0));
+  if (rc !== 0) {
+    throw new Error(`推理失败：${String(b.err())}`);
+  }
+
+  return Array.from(out);
+}

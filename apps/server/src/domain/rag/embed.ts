@@ -1,38 +1,36 @@
 /**
- * embedding 通道——**可选**。
+ * embedding 通道 —— 双路径 + 优雅降级。
  *
- * ## 为什么做成可选
+ * ## 两条推理路径
  *
- * 向量检索的刚性约束：文档向量可以预计算，但**查询向量必须运行时现算**。
- * 所以「预填充好数据库就能离线用」只对了一半——没有模型就没有 query 向量。
+ *   路径 A  本地 ONNX（bun:ffi 直调 libonnxruntime.so）
+ *           断网环境唯一可行；模型 24MB、库 27MB，全部在仓库里
+ *   路径 B  @huggingface/transformers
+ *           需要 npm 包（带预编译二进制），联网环境可用
  *
- * 本项目据此把 embedding 设计成**能力探测 + 优雅降级**：
- *   - 模型资产齐备且 transformers 可加载 → 走向量通道（+ 词法通道混合）
- *   - 否则 → 只用词法通道（BM25，零依赖）
+ * A 优先。A 不可用才试 B，都不行则整个向量通道关闭，检索降级为纯词法。
  *
- * 这条路径让同一个代码库同时覆盖两种部署形态：
- *   - U 盘便携版：不带模型，纯词法，23MB 都省了
- *   - 完整版：带 bge-small-zh（24MB），混合检索
+ * ## 为什么两条都留着
  *
- * ## 模型资产
+ * A 依赖 bun:ffi + Linux x64，Windows 上要用对应的 DLL（见 docs/本地推理.md）；
+ * B 跨平台但必须联网装包。留着 B 是为了「有网环境少一层折腾」。
  *
- * 期望目录结构（仓库根 models/，不入 git）：
- *   models/onnx-community/bge-small-zh-v1.5-ONNX/
- *     ├── config.json
- *     ├── tokenizer.json
- *     ├── tokenizer_config.json
- *     └── onnx/model_quantized.onnx(+_data)
+ * ## 刚性约束（这一点最容易被忽略）
  *
- * 缺失时 `probe()` 返回 unavailable，检索侧自动走词法，不抛错。
+ * 文档向量可以预计算存库，但**查询向量必须运行时现算**。
+ * 所以「预填充数据库就能离线用」只对一半——没有模型就没有 query 向量。
+ * 这也是为什么词法通道必须存在：它零依赖，永远可用。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { env } from '../env';
+import * as local from './local-onnx';
+import { WordPieceTokenizer } from './wordpiece';
 
 const MODEL_ID = 'onnx-community/bge-small-zh-v1.5-ONNX';
 
-/** bge-small-zh-v1.5 的输出维度。与模型脱节时宁可报错，也不让混维度向量进库 */
+/** bge-small-zh-v1.5 的输出维度 */
 export const EMBEDDING_DIM = 512;
 
 /** 推理必需文件 */
@@ -45,26 +43,8 @@ const REQUIRED_FILES = [
 ];
 
 export type EmbedStatus =
-  | { available: true; dim: number; dir: string }
+  | { available: true; dim: number; dir: string; backend: 'local-onnx' | 'transformers' }
   | { available: false; reason: string; dir: string };
-
-/**
- * 推理运行时是否装了。
- *
- * 只查文件不够：模型资产齐备但 `@huggingface/transformers` 没装时，
- * probe() 会说 available，等到真调用才炸——这会让「导入书」这种写路径
- * 直接 500，而正确行为是降级为无向量入库。
- * 故 probe 必须同时确认运行时存在。
- */
-function runtimeInstalled(): boolean {
-  try {
-    // 只解析路径，不加载模块（加载要几百 ms）
-    require.resolve('@huggingface/transformers');
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** 缺失或为 0 字节的必需文件 */
 function findMissingAssets(modelDir: string): string[] {
@@ -77,7 +57,19 @@ function findMissingAssets(modelDir: string): string[] {
   });
 }
 
-/** 探测 embedding 能力。不加载模型，只查文件——可在 health 端点频繁调用 */
+/** transformers.js 是否装了（只解析，不加载） */
+function transformersInstalled(): boolean {
+  try {
+    require.resolve('@huggingface/transformers');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 探测 embedding 能力。不加载模型，只查文件与包——可在 health 端点频繁调用。
+ */
 export function probe(): EmbedStatus {
   const dir = env.embeddingModelDir;
   const modelDir = path.join(dir, MODEL_ID);
@@ -89,49 +81,59 @@ export function probe(): EmbedStatus {
   if (missing.length > 0) {
     return { available: false, reason: `模型资产不完整：${missing.join('、')}`, dir };
   }
-  if (!runtimeInstalled()) {
-    return {
-      available: false,
-      reason: '推理运行时未安装（@huggingface/transformers）——向量通道关闭',
-      dir,
-    };
+
+  // 路径 A：本地 ONNX（断网首选）
+  const localStatus = local.probeLocal();
+  if (localStatus.available) {
+    return { available: true, dim: EMBEDDING_DIM, dir, backend: 'local-onnx' };
   }
-  return { available: true, dim: EMBEDDING_DIM, dir };
+
+  // 路径 B：transformers.js（需 npm 包）
+  if (transformersInstalled()) {
+    return { available: true, dim: EMBEDDING_DIM, dir, backend: 'transformers' };
+  }
+
+  return {
+    available: false,
+    reason: `两条路径都不可用。本地：${localStatus.reason}；npm：@huggingface/transformers 未安装`,
+    dir,
+  };
 }
 
-// ===== 运行时加载（仅在能力可用时） =====
+// ===== 路径 A 状态 =====
+
+let tokenizer: WordPieceTokenizer | null = null;
+let tokenizerError: string | null = null;
+let localWarmed = false;
+
+function getTokenizer(): WordPieceTokenizer {
+  if (tokenizer) return tokenizer;
+  if (tokenizerError) throw new Error(tokenizerError);
+  try {
+    const modelDir = path.join(env.embeddingModelDir, MODEL_ID);
+    tokenizer = WordPieceTokenizer.fromModelDir(modelDir);
+    return tokenizer;
+  } catch (err) {
+    tokenizerError = err instanceof Error ? err.message : String(err);
+    throw new Error(tokenizerError);
+  }
+}
+
+// ===== 路径 B 状态（transformers.js 单例）=====
 
 type Extractor = (texts: string[], opts: unknown) => Promise<{ tolist(): number[][] }>;
-
 interface Holder {
   extractor?: Promise<Extractor>;
-  warmed?: boolean;
-  /** 加载失败的原因（缓存下来，避免每次调用都重试） */
   failure?: string;
 }
-
 const holder = globalThis as typeof globalThis & { __bokEmbedding?: Holder };
-const state: Holder = (holder.__bokEmbedding ??= {});
+const tfState: Holder = (holder.__bokEmbedding ??= {});
 
-/**
- * 加载 ONNX 推理管线。
- *
- * `@huggingface/transformers` 是**可选依赖**：断网环境可能装不上，
- * 故用动态 import，装不上时把原因记进 state.failure 而不是让整个服务崩掉。
- */
-async function load(): Promise<Extractor> {
-  if (state.extractor) return state.extractor;
-  if (state.failure) throw new Error(state.failure);
-
-  const st = probe();
-  if (!st.available) {
-    state.failure = st.reason;
-    throw new Error(st.reason);
-  }
+async function loadTransformers(): Promise<Extractor> {
+  if (tfState.extractor) return tfState.extractor;
+  if (tfState.failure) throw new Error(tfState.failure);
 
   try {
-    // 用非字面量路径动态 import：tsc 无法静态解析，故不需要该包的类型声明。
-    // 运行时若包不存在，import 抛错并落到下方 catch，降级为词法通道。
     const pkg = '@huggingface/' + 'transformers';
     const mod = await import(/* webpackIgnore: true */ pkg);
     const hfEnv = mod.env;
@@ -140,45 +142,57 @@ async function load(): Promise<Extractor> {
     hfEnv.allowLocalModels = true;
     hfEnv.localModelPath = env.embeddingModelDir;
 
-    state.extractor = mod
+    tfState.extractor = mod
       .pipeline('feature-extraction', MODEL_ID, { dtype: 'q8' as never })
       .catch((err: unknown) => {
         // 失败必须清空句柄：否则留下一个已拒绝的 Promise，后续调用全部原样返回同一个拒绝，
         // 即使模型文件已修复，本进程也再不会重新加载——唯一解法是重启进程。
-        state.extractor = undefined;
-        state.failure = err instanceof Error ? err.message : String(err);
+        tfState.extractor = undefined;
+        tfState.failure = err instanceof Error ? err.message : String(err);
         throw err;
       }) as Promise<Extractor>;
 
-    return await state.extractor;
+    return await tfState.extractor;
   } catch (err) {
-    const reason =
-      err instanceof Error
-        ? `transformers 不可用（${err.message}）——向量通道关闭，检索走词法`
-        : String(err);
-    state.failure = reason;
-    throw new Error(reason);
+    tfState.failure = err instanceof Error ? err.message : String(err);
+    throw new Error(tfState.failure);
   }
 }
 
-/** 预热：进程启动阶段调用，把冷加载挡在请求路径之外。失败不抛，只记状态 */
+// ===== 对外接口 =====
+
+/**
+ * 预热：进程启动阶段调用，把冷加载挡在请求路径之外。
+ *
+ * 失败不抛——降级是预期路径之一，不该在启动时刷错误日志。
+ */
 export async function warmup(): Promise<void> {
+  const status = probe();
+  if (!status.available) return;
+
   try {
-    await load();
-    state.warmed = true;
+    if (status.backend === 'local-onnx') {
+      getTokenizer();
+      // 跑一条最短文本，把 ONNX session 建起来
+      const enc = getTokenizer().encode('预热');
+      await local.embedIds(enc.inputIds);
+      localWarmed = true;
+    } else {
+      await loadTransformers();
+    }
   } catch {
-    // 降级是预期路径之一，不该在启动时刷错误日志
+    // 记在 failureReason 里，不抛
   }
 }
 
 /** 模型是否已加载就绪（不触发加载） */
 export function isReady(): boolean {
-  return state.warmed === true;
+  return localWarmed || tfState.extractor !== undefined;
 }
 
-/** 上一次加载失败的原因（未失败为 undefined） */
+/** 上一次加载失败的原因 */
 export function failureReason(): string | undefined {
-  return state.failure;
+  return tokenizerError ?? tfState.failure ?? local.failureReason();
 }
 
 /**
@@ -188,7 +202,22 @@ export function failureReason(): string | undefined {
  */
 export async function embed(texts: string[]): Promise<number[][]> {
   if (texts.length === 0) return [];
-  const extractor = await load();
+
+  const status = probe();
+  if (!status.available) throw new Error(status.reason);
+
+  if (status.backend === 'local-onnx') {
+    const tok = getTokenizer();
+    const out: number[][] = [];
+    for (const t of texts) {
+      const enc = tok.encode(t);
+      out.push(await local.embedIds(enc.inputIds));
+    }
+    return out;
+  }
+
+  // transformers.js 路径：它自己做分词与池化
+  const extractor = await loadTransformers();
   const output = await extractor(texts, { pooling: 'mean', normalize: true });
   const rows = output.tolist();
 

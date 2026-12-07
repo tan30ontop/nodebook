@@ -15,7 +15,9 @@
     "import:book": "bun scripts/import-book.ts",
     "backfill:embed": "bun scripts/backfill-embed.ts",
     "smoke:embed": "bun scripts/smoke-embed.ts",
-    "smoke:retrieve": "bun scripts/smoke-retrieve.ts"
+    "smoke:retrieve": "bun scripts/smoke-retrieve.ts",
+    "smoke:local-embed": "bun scripts/smoke-local-embed.ts",
+    "smoke:chunk": "bun scripts/smoke-chunk.ts"
   },
   "dependencies": {
     "@bok/contracts": "workspace:*",
@@ -29,7 +31,8 @@
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "zod": "^4.6.4"
+    "zod": "^4.6.4",
+    "koffi": "3.1.1"
   },
   "devDependencies": {
     "@nestjs/cli": "11.0.24",

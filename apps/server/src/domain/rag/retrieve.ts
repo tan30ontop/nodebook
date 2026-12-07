@@ -29,6 +29,7 @@ import { prisma } from '../db/prisma';
 import { embed, probe } from './embed';
 import { buildIndex, indexedCount, isIndexed, lexicalSearch } from './lexical';
 import type { LexicalDoc } from './lexical';
+import { rebuildVectorCache, searchVector, cacheSize } from './vector-cache';
 
 /** RRF 常数（Cormack et al. 2009 推荐值） */
 const RRF_K = 60;
@@ -75,6 +76,11 @@ export async function rebuildLexicalIndex(): Promise<number> {
   }));
 
   buildIndex(docs);
+
+  // 向量缓存在这里一起重建：两者必须同步，
+  // 否则会出现「词法索引有这条切片、向量缓存没有」的错位。
+  await rebuildVectorCache();
+
   return docs.length;
 }
 
@@ -85,22 +91,15 @@ async function ensureIndex(): Promise<void> {
   }
 }
 
-/** 余弦相似度。向量已 L2 归一化时点积即余弦，但仍显式除模长以防历史脏数据 */
-function cosine(a: number[], b: number[]): number {
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom === 0 ? 0 : dot / denom;
-}
-
-/** 向量通道：返回按余弦降序的 chunkId 列表 */
+/**
+ * 向量通道：返回按余弦降序的 chunkId 列表。
+ *
+ * 走内存缓存（vector-cache.ts），不再每次从 PG 拉向量——
+ * 朴素实现单次检索 550ms，其中 99% 花在传输与反序列化上。
+ *
+ * 过滤在拿到候选后做：缓存只存 chunkId + 向量，不含书的元信息。
+ * 故先过取 depth*2 个候选，再按 bookSlug/kind/codePrefix 筛。
+ */
 async function vectorSearch(
   query: string,
   depth: number,
@@ -109,29 +108,30 @@ async function vectorSearch(
   const [qv] = await embed([query]);
   if (!qv) return [];
 
-  const rows = await prisma.chunk.findMany({
+  const hasFilter = Boolean(filters.bookSlug || filters.kind || filters.codePrefix);
+  // 有过滤时过取：缓存里的候选不知道属于哪本书，筛掉之后仍要够 depth
+  const fetchN = hasFilter ? Math.min(depth * 4, cacheSize() || depth * 4) : depth;
+
+  const hits = searchVector(qv, fetchN);
+  if (hits.length === 0) return [];
+  if (!hasFilter) return hits.map((h) => h.chunkId);
+
+  // 按过滤条件筛：需要查这些 chunk 的元信息
+  const ids = hits.map((h) => h.chunkId);
+  const meta = await prisma.chunk.findMany({
     where: {
-      // 无向量的切片不进向量通道（可能是导入时跳过了嵌入）
-      embedding: { isEmpty: false },
+      id: { in: ids },
       ...(filters.kind ? { kind: filters.kind } : {}),
       document: {
         ...(filters.bookSlug ? { book: { slug: filters.bookSlug } } : {}),
         ...(filters.codePrefix ? { code: { startsWith: filters.codePrefix } } : {}),
       },
     },
-    select: { id: true, embedding: true },
+    select: { id: true },
   });
+  const ok = new Set(meta.map((m) => m.id));
 
-  const scored = rows
-    .map((r) => {
-      // 换过模型时旧向量维度不同——混算会得到无意义分数，宁可跳过
-      if (r.embedding.length !== qv.length) return null;
-      return { id: r.id, score: cosine(qv, r.embedding) };
-    })
-    .filter((x): x is { id: string; score: number } => x !== null)
-    .sort((a, b) => b.score - a.score);
-
-  return scored.slice(0, depth).map((s) => s.id);
+  return ids.filter((id) => ok.has(id)).slice(0, depth);
 }
 
 /**
