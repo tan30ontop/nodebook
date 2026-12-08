@@ -8,7 +8,7 @@ import { AppModule } from './app.module';
 import { env } from './domain/env';
 import { warmup } from './domain/rag/embed';
 import { rebuildLexicalIndex } from './domain/rag/retrieve';
-import { usingPGlite } from './domain/db/prisma';
+import { usingPGlite, pgliteDataDir } from './domain/db/prisma';
 
 /**
  * 服务入口。
@@ -109,7 +109,9 @@ async function bootstrap() {
   console.log(`[server] listening on ${env.port}`);
 
   if (usingPGlite) {
-    console.log(`[server] 数据库：PGlite（${process.env.PGLITE_DIR}）`);
+    // 用实际解析出的目录，不是环境变量——双击 exe 时环境变量是空的，
+    // 目录是 automatic 探测出来的（cwd/data 或 exe 旁/data）
+    console.log(`[server] 数据库：PGlite（${pgliteDataDir ?? '?'}）`);
   } else {
     console.log(`[server] 数据库：PostgreSQL（${env.databaseUrl.replace(/:[^:@]*@/, ':***@')}）`);
   }

@@ -10,10 +10,21 @@
  *   模式 B  PostgreSQL（独立进程）
  *           默认。用于 Docker 部署与开发。
  *
- * ## 怎么选
+ * ## 怎么选（默认 PGlite）
  *
- * 只看 `PGLITE_DIR` 有没有设。这个优先级是对的：
- * 单文件版一定会设它，Docker 版一定不设，不会歧义。
+ * 判据是 **`DATABASE_URL` 有没有设**，而不是 `PGLITE_DIR`：
+ *
+ *   设了 DATABASE_URL  → PostgreSQL（Docker、开发）
+ *   没设              → PGlite（默认）
+ *
+ * 为什么反过来：早先是「设了 PGLITE_DIR 才用 PGlite」，
+ * 结果用户在 Windows 上**直接双击 exe**（而不是走 启动.bat）时，
+ * 环境变量没继承，程序退回找 PostgreSQL，报
+ * `Can't reach database server at 127.0.0.1:5432`。
+ *
+ * 这不是用户操作错，是设计错——单文件版的定位就是「双击就跑」，
+ * 不该要求先设环境变量。Docker 版一定有 DATABASE_URL（compose 里配的），
+ * 所以反过来判断不会引入歧义。
  *
  * ## 为什么要抽成 factory 而不是直接给实例
  *
@@ -23,6 +34,9 @@
  * 让模块顶层能保持同步导出 `prisma`。
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { env } from '../env';
 
@@ -31,8 +45,46 @@ const globalForPrisma = globalThis as unknown as {
   pgliteFactory?: unknown;
 };
 
-/** 是否使用嵌入式 PGlite */
-export const usingPGlite = Boolean(process.env.PGLITE_DIR);
+/** 实际使用的 PGlite 数据目录（供日志与诊断展示） */
+export let pgliteDataDir: string | null = null;
+
+/**
+ * PGlite 的默认数据目录。
+ *
+ * 依次尝试：
+ *   1. 当前工作目录下的 data/          双击 exe 时 cwd 通常是 exe 所在目录
+ *   2. 可执行文件所在目录下的 data/      某些启动器会把 cwd 设成别处
+ *   3. 用户目录下的 .bok/data           兜底（前两个都不可写时）
+ *
+ * 选第一个「父目录可写」的路径。这里只看目录能否创建，不做真实写入测试——
+ * 真正的错误留给 PGlite 报，它的话更具体。
+ */
+function defaultPGliteDir(): string {
+  const candidates = [
+    path.join(process.cwd(), 'data'),
+    path.join(path.dirname(process.execPath), 'data'),
+    path.join(os.homedir(), '.bok', 'data'),
+  ];
+
+  for (const c of candidates) {
+    try {
+      fs.mkdirSync(path.dirname(c), { recursive: true });
+      fs.mkdirSync(c, { recursive: true });
+      return c;
+    } catch {
+      // 不可写，试下一个
+    }
+  }
+  return candidates[0];
+}
+
+/**
+ * 是否使用嵌入式 PGlite。
+ *
+ * 默认 true —— 只有显式配了 DATABASE_URL 才走外部 PostgreSQL。
+ * 见上方注释：这样双击 exe 就能跑，不必依赖启动脚本设环境变量。
+ */
+export const usingPGlite = !process.env.DATABASE_URL?.trim();
 
 function makeClient(): PrismaClient {
   if (usingPGlite) {
@@ -46,7 +98,17 @@ function makeClient(): PrismaClient {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { PGliteAdapterFactory } = require('./pglite-adapter') as typeof import('./pglite-adapter');
 
-    const factory = new PGliteAdapterFactory({ dataDir: process.env.PGLITE_DIR });
+    /*
+     * 数据目录：优先 PGLITE_DIR，否则用「可执行文件/工作目录旁边的 data/」。
+     *
+     * 后者让「双击 exe + 有个 data 目录」这个最自然的用法直接成立，
+     * 不需要任何环境变量。
+     */
+    const dataDir = process.env.PGLITE_DIR?.trim() || defaultPGliteDir();
+    pgliteDataDir = dataDir;
+    console.log(`[db] PGlite 数据目录：${dataDir}`);
+
+    const factory = new PGliteAdapterFactory({ dataDir });
     globalForPrisma.pgliteFactory = factory;
 
     return new PrismaClient({ adapter: factory as never });

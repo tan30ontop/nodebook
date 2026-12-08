@@ -1,8 +1,25 @@
 import path from 'node:path';
 import dotenv from 'dotenv';
 
-// 环境变量统一在仓库根 .env（单一来源，.env.example 入库）。
-dotenv.config({ path: ['../../.env', '.env'] });
+/*
+ * 只在「源码/开发形态」读 .env，单文件可执行**不读**。
+ *
+ * 为什么：单文件版的定位是「双击就跑」，不该受用户机器上任何 .env 影响。
+ * 早先无条件执行 dotenv.config，结果双击 exe 时若 cwd 附近恰好有 .env
+ * （或者 cd 到仓库里运行），就会读到 DATABASE_URL → 走 PostgreSQL 分支 →
+ * 报 Can't reach database server at 127.0.0.1:5432。
+ *
+ * 判断依据用 Bun.embeddedFiles：只有 --compile 产物才有这个数组。
+ */
+const isCompiledBinary = (() => {
+  const B = globalThis as unknown as { Bun?: { embeddedFiles?: unknown[] } };
+  return Array.isArray(B.Bun?.embeddedFiles) && (B.Bun!.embeddedFiles?.length ?? 0) > 0;
+})();
+
+if (!isCompiledBinary) {
+  // 环境变量统一在仓库根 .env（单一来源，.env.example 入库）。
+  dotenv.config({ path: ['../../.env', '.env'] });
+}
 
 /**
  * 找模型目录。
@@ -50,7 +67,9 @@ function findModelDir(): string {
 }
 
 export const env = {
-  databaseUrl: process.env.DATABASE_URL ?? 'postgresql://bok:bok@127.0.0.1:5432/bok',
+  // 留空表示「没配」——prisma.ts 据此决定走 PGlite。
+  // 不再给一个 127.0.0.1:5432 的假默认值：那会让「没配」看起来像「配了但连不上」。
+  databaseUrl: process.env.DATABASE_URL?.trim() ?? '',
   port: Number(process.env.SERVER_PORT ?? process.env.PORT ?? 3001),
 
   // LLM 端点（可选）。留空 = 只检索不生成——断网环境的常见形态。
