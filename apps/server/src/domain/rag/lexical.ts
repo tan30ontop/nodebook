@@ -178,6 +178,7 @@ export function indexedCount(): number {
 }
 
 export interface LexicalFilters {
+  /** 限定书目；不传 = 全库 */
   bookSlug?: string;
   kind?: ChunkKind;
   codePrefix?: string;

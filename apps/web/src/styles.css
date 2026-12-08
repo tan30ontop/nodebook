@@ -324,3 +324,10 @@ body {
   font-family: ui-monospace, monospace;
   font-size: 11px;
 }
+
+/* 空状态说明：保留文本里的换行（提示文案用 \n 分行） */
+.empty p {
+  white-space: pre-line;
+  font-size: 13px;
+  line-height: 1.8;
+}

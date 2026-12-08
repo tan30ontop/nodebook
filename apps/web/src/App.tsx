@@ -112,15 +112,21 @@ export function App() {
 
       <div className="body">
         <aside className="sidebar">
-          <h3>书库</h3>
+          {/* 搜索范围是二选一：全库 / 某一本。
+              不做多选——跨书混合检索的排序偏差实测很大
+              （25 本书查「索引」时 80% 来自同一本），
+              让用户自己指定范围比配额启发式更准。 */}
+          <h3>搜索范围</h3>
           <button
             type="button"
             className={`book-item ${activeBook === null ? 'active' : ''}`}
             onClick={() => setActiveBook(null)}
           >
-            全部书
-            <span className="meta">{totalChunks} 切片</span>
+            全库
+            <span className="meta">{books.length} 本 · {totalChunks} 切片</span>
           </button>
+
+          <h3>搜这一本</h3>
           {books.map((b) => (
             <button
               key={b.slug}
@@ -177,7 +183,11 @@ export function App() {
                 {tookMs !== null ? ` · ${tookMs}ms` : ''}
               </span>
             )}
-            {activeBook && <span>范围：{activeBook}</span>}
+            {activeBook && (
+              <span>
+                只搜《{books.find((b) => b.slug === activeBook)?.title ?? activeBook}》
+              </span>
+            )}
           </div>
 
           {error && <div className="err">{error}</div>}
@@ -188,7 +198,7 @@ export function App() {
               <p>
                 {books.length === 0
                   ? '先导入一本书：POST /api/admin/books，body 为 { slug, title, content }'
-                  : '检索会返回书里的原文片段与代码块，不生成、不编造。'}
+                  : '检索会返回书里的原文片段与代码块，不生成、不编造。\n想只搜某一本，点左侧书名。'}
               </p>
             </div>
           )}

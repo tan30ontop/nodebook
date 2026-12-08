@@ -83,7 +83,7 @@ async function main() {
     r4.hits[0]?.title,
   );
 
-  console.log('\n--- 5. 过滤轴 ---');
+  console.log('\n--- 5. 过滤轴：书单选严格隔离 ---');
   // 挑一本有内容的书（切片数 > 10），否则用它的短内容查当然 0 条，
   // 断言会变成空转。查询词取该书标题，保证一定命中自己。
   const book = await prisma.book.findFirst({
@@ -111,6 +111,16 @@ async function main() {
         '过滤到无关书时不给其他书的结果',
         r5b.hits.every((h) => h.bookSlug === other.slug),
         `${r5b.hits.length} 条`,
+      );
+
+      // 关键断言：限额不该让单选"借"别的书来凑数。
+      // 曾经考虑过跨书混合检索 + 书级配额，后来决定不做——
+      // 选了书就只搜那一本，宁可结果少也不混入其他书。
+      const r5c = await retrieve('索引 锁 线程 模型', { bookSlug: book.slug }, 20);
+      check(
+        '大 topK 下单选仍严格不混入他书',
+        r5c.hits.every((h) => h.bookSlug === book.slug),
+        `${r5c.hits.length} 条，书籍 ${[...new Set(r5c.hits.map((h) => h.bookSlug))].join(',') || '无'}`,
       );
     }
   }

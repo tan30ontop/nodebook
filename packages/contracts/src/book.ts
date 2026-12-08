@@ -104,7 +104,19 @@ export interface RetrievedChunk {
 
 /** 检索过滤（硬过滤，不参与打分） */
 export interface RetrieveFilters {
-  /** 限定某本书（slug）；不传 = 全库 */
+  /**
+   * 限定书目（slug）；不传 = 全库。
+   *
+   * 刻意做成单值而非数组：搜索界面是「选一本书 → 搜这本书」，
+   * 不做跨书混合检索。理由——
+   *
+   * 实测过跨书检索的偏差：25 本书共用索引时，查「索引」的 top15 里
+   * 80% 来自同一本（那本 123 个切片，最小的只有 3 个，差 41 倍）。
+   * 加书级配额能缓解，但那是「猜用户想看哪本」；
+   * 让用户自己选，比任何启发式都准。
+   *
+   * 单值还带来一个实际好处：检索池小一个数量级，延迟更稳。
+   */
   bookSlug?: string;
   /** 限定切片类型；不传 = 全部 */
   kind?: ChunkKind;
@@ -205,7 +217,8 @@ export const BookCreateSchema = z.object({
 /** 检索请求校验 */
 export const RetrieveQuerySchema = z.object({
   q: z.string().min(1, '查询不能为空'),
-  bookSlug: z.string().regex(SLUG_RE).optional(),
+  /** 书目 slug；不传 = 全库 */
+  bookSlug: z.string().regex(SLUG_RE, 'book 只能是小写字母数字与短横线').optional(),
   kind: z.enum(['text', 'code', 'table']).optional(),
   codePrefix: z.string().regex(CODE_RE).optional(),
   topK: z.coerce.number().int().min(1).max(50).default(8),

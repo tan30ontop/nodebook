@@ -59,6 +59,7 @@ export const api = {
 
   search: (params: {
     q: string;
+    /** 书目 slug；不传 = 全库 */
     bookSlug?: string;
     kind?: 'text' | 'code' | 'table';
     codePrefix?: string;

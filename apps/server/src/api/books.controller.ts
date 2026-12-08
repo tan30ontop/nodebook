@@ -58,6 +58,11 @@ export class BooksController {
  */
 @Controller('api/search')
 export class SearchController {
+  /**
+   * 检索。
+   *
+   * `?book=<slug>` 限定只搜这一本；不传 = 全库。
+   */
   @Get()
   async search(
     @Query('q') q: string | undefined,
