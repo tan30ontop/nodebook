@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BookRow, RetrievedChunk } from '@bok/contracts';
 import { api, ApiError } from './lib/api';
+import { extractTerms, highlight, mergeSegments } from './lib/highlight';
 
 /** 能力状态（顶栏展示，让人知道当前走的是哪条通道） */
 interface Caps {
@@ -56,6 +57,7 @@ export function App() {
         setMode(res.mode);
         setTookMs(res.tookMs);
         setSearched(true);
+        setSearchedQuery(text);
       } catch (e) {
         // ApiError 带后端信封，展示 message；其它异常原样
         setError(e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e));
@@ -84,6 +86,11 @@ export function App() {
     () => books.reduce((n, b) => n + b.chunkCount, 0),
     [books],
   );
+
+  // 高亮词从「实际搜出去的那次查询」里取，不是输入框的实时内容——
+  // 否则边打字边变黄，视觉噪音很大。
+  const [searchedQuery, setSearchedQuery] = useState('');
+  const terms = useMemo(() => extractTerms(searchedQuery), [searchedQuery]);
 
   return (
     <div className="app">
@@ -211,7 +218,7 @@ export function App() {
           )}
 
           {hits.map((h, i) => (
-            <HitCard key={`${h.bookSlug}-${h.code}-${i}`} hit={h} />
+            <HitCard key={`${h.bookSlug}-${h.code}-${i}`} hit={h} terms={terms} />
           ))}
         </main>
       </div>
@@ -219,31 +226,85 @@ export function App() {
   );
 }
 
+/** 代码块折叠阈值：超过这么多行就折起来，避免一屏只放得下一条结果 */
+const CODE_COLLAPSE_LINES = 30;
+
 /** 一条命中。code 类切片整块用 <pre> 渲染，不参与 markdown 解析 */
-function HitCard({ hit }: { hit: RetrievedChunk }) {
+function HitCard({ hit, terms }: { hit: RetrievedChunk; terms: string[] }) {
+  const isCode = hit.kind === 'code';
+  const raw = isCode ? stripFence(hit.content) : hit.content;
+
+  // 折叠状态：默认展开短代码，长代码折起来
+  const lines = useMemo(() => raw.split('\n'), [raw]);
+  const [expanded, setExpanded] = useState(false);
+  const collapsible = isCode && lines.length > CODE_COLLAPSE_LINES;
+  const shown = collapsible && !expanded ? lines.slice(0, CODE_COLLAPSE_LINES) : lines;
+
   return (
     <article className="hit">
       <div className="hit-head">
         <span className="hit-code">[{hit.code}]</span>
-        <span className="hit-title">{hit.title}</span>
-        {hit.kind === 'code' && <span className="lang-tag">{hit.lang ?? 'code'}</span>}
+        <span className="hit-title">
+          <Highlighted text={hit.title} terms={terms} />
+        </span>
+        {isCode && <span className="lang-tag">{hit.lang ?? 'code'}</span>}
         {hit.kind === 'table' && <span className="lang-tag">table</span>}
         <span className="hit-score">{hit.score.toFixed(2)}</span>
         <span className="hit-path">
-          《{hit.bookTitle}》 · {hit.path.join(' › ')}
+          《<Highlighted text={hit.bookTitle} terms={terms} />》 ·{' '}
+          <Highlighted text={hit.path.join(' › ')} terms={terms} />
         </span>
       </div>
+
       <div className="hit-body">
-        {hit.kind === 'code' ? (
-          // 代码块原样输出：不做 markdown 解析，否则 ``` 会被当成文本
+        {isCode ? (
+          // 代码块原样输出：不做 markdown 解析，否则 ``` 会被当成文本。
+          // 高亮仍然生效——按字面词切分，不改大小写、不动缩进。
           <pre>
-            <code>{stripFence(hit.content)}</code>
+            <code>
+              <Highlighted text={shown.join('\n')} terms={terms} />
+            </code>
           </pre>
         ) : (
-          <PlainText text={hit.content} />
+          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+            <Highlighted text={raw} terms={terms} />
+          </div>
+        )}
+
+        {collapsible && (
+          <button type="button" className="expand-btn" onClick={() => setExpanded((v) => !v)}>
+            {expanded
+              ? '收起'
+              : `展开其余 ${lines.length - CODE_COLLAPSE_LINES} 行（共 ${lines.length} 行）`}
+          </button>
         )}
       </div>
     </article>
+  );
+}
+
+/**
+ * 把文本渲染成带高亮的 React 节点。
+ *
+ * 走节点而不是 innerHTML：书的内容是任意文本，
+ * 拼 HTML 再塞进去等于开一个没必要的 XSS 面。
+ */
+function Highlighted({ text, terms }: { text: string; terms: string[] }) {
+  const segments = useMemo(() => mergeSegments(highlight(text, terms)), [text, terms]);
+  if (segments.length === 1 && !segments[0].hit) return <>{text}</>;
+
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.hit ? (
+          <mark key={i} className="hl">
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={i}>{seg.text}</span>
+        ),
+      )}
+    </>
   );
 }
 
@@ -255,13 +316,3 @@ function stripFence(text: string): string {
   return lines.join('\n');
 }
 
-/**
- * 正文渲染。
- *
- * 刻意不做完整 markdown：本项目的正文里 60% 是代码块，而代码块在切块阶段
- * 已被拆成独立的 kind='code' 切片。剩下的 text 片段里主要是段落、列表、行内代码，
- * 用 <pre-wrap> 原样保留换行比引一个 markdown 解析器更不容易出错，也更轻。
- */
-function PlainText({ text }: { text: string }) {
-  return <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{text}</div>;
-}

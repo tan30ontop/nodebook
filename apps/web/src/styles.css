@@ -331,3 +331,39 @@ body {
   font-size: 13px;
   line-height: 1.8;
 }
+
+/* ===== 高亮 ===== */
+/* 用半透明黄底而不是纯黄：代码块里高亮密度高，纯黄会刺眼 */
+mark.hl {
+  background: rgba(255, 214, 102, 0.28);
+  color: #ffe9a8;
+  border-radius: 2px;
+  padding: 0 1px;
+  /* 代码里高亮不能改字距，否则缩进对齐会歪 */
+  font: inherit;
+}
+
+pre mark.hl {
+  background: rgba(255, 214, 102, 0.22);
+  color: #ffe9a8;
+}
+
+/* ===== 代码折叠 ===== */
+.expand-btn {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--accent);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.expand-btn:hover {
+  background: var(--accent-dim);
+  color: #fff;
+}

@@ -30,7 +30,10 @@
     "smoke:retrieve": "bun run --filter server smoke:retrieve",
     "build:native": "bun scripts/build-native.ts",
     "check:native": "bun scripts/build-native.ts --check",
-    "smoke:chunk": "bun run --filter server smoke:chunk"
+    "smoke:chunk": "bun run --filter server smoke:chunk",
+    "pack:codebook": "bun scripts/pack-codebook.ts",
+    "pack:usb": "bun scripts/pack-usb.ts",
+    "smoke:highlight": "bun scripts/smoke-highlight.ts"
   },
   "trustedDependencies": [
     "@prisma/engines",
