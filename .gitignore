@@ -61,3 +61,8 @@ glibc-runtime/
 
 # 单文件可执行产物（98MB/个，用 bun run build:exe 生成）
 dist-exe/
+
+# Windows 原生资源（16MB dll + 1MB koffi.node）
+# 打包 Windows exe 时用，不入库：从官方发行版取，脚本会提示
+native/onnxruntime.dll
+native/koffi-win32/

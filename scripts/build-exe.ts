@@ -62,13 +62,46 @@ interface Target {
   /** 输出文件名 */
   outfile: string;
   label: string;
+  /** 该平台要嵌入的原生资源（repo 内相对路径，文件或目录） */
+  nativeAssets: string[];
 }
 
+/*
+ * 各平台要嵌哪些原生资源。
+ *
+ * 只嵌「该平台用得上」的，不能一股脑全带——
+ * onnxruntime.dll 有 16MB，打到 Linux 版里纯属浪费。
+ *
+ * 这些文件不由 git 管理（.gitignore 里排除了），
+ * 缺失时打包脚本会跳过并给出提示，不会硬失败。
+ */
 const TARGETS: Record<string, Target> = {
-  linux: { bunTarget: 'bun-linux-x64', outfile: 'bok-server-linux-x64', label: 'Linux x64' },
-  win: { bunTarget: 'bun-windows-x64', outfile: 'bok-server-win-x64.exe', label: 'Windows x64' },
-  mac: { bunTarget: 'bun-darwin-x64', outfile: 'bok-server-mac-x64', label: 'macOS x64' },
-  'mac-arm': { bunTarget: 'bun-darwin-arm64', outfile: 'bok-server-mac-arm64', label: 'macOS arm64' },
+  linux: {
+    bunTarget: 'bun-linux-x64',
+    outfile: 'bok-server-linux-x64',
+    label: 'Linux x64',
+    // Linux 版靠外置 native/ 目录（.so 有 26MB，嵌进 exe 反而累赘）
+    nativeAssets: [],
+  },
+  win: {
+    bunTarget: 'bun-windows-x64',
+    outfile: 'bok-server-win-x64.exe',
+    label: 'Windows x64',
+    // Windows 上没有外置 native/ 也应当能用 → 把 dll 与 koffi 嵌进去
+    nativeAssets: ['native/onnxruntime.dll', 'native/koffi-win32'],
+  },
+  mac: {
+    bunTarget: 'bun-darwin-x64',
+    outfile: 'bok-server-mac-x64',
+    label: 'macOS x64',
+    nativeAssets: [],
+  },
+  'mac-arm': {
+    bunTarget: 'bun-darwin-arm64',
+    outfile: 'bok-server-mac-arm64',
+    label: 'macOS arm64',
+    nativeAssets: [],
+  },
 };
 
 function parseArgs(argv: string[]) {
@@ -139,6 +172,16 @@ function main() {
     console.log(`\n--- 3. 打包 ${t.label} ---`);
     const outfile = path.join(OUT_DIR, t.outfile);
 
+    // 只把该平台存在的资源加进去；缺失的跳过（某些资源不入 git）
+    const assets: string[] = [path.relative(SERVER, WEB_DIST)];
+    for (const a of t.nativeAssets) {
+      if (fs.existsSync(path.join(ROOT, a))) {
+        assets.push(path.relative(SERVER, path.join(ROOT, a)));
+      } else {
+        console.log(`  ⚠ 缺少 ${a}，该平台将不含此项`);
+      }
+    }
+
     const bunArgs = [
       'build',
       entry,
@@ -148,8 +191,7 @@ function main() {
       outfile,
       // 前端静态文件：--asset 会保留 `dist/` 这一层，
       // 运行时从 /$bunfs/root/dist/ 读（见 main.ts 的 findWebRoot）
-      '--asset',
-      path.relative(SERVER, WEB_DIST),
+      ...assets.flatMap((a) => ['--asset', a]),
       ...EXTERNALS.flatMap((e) => ['--external', e]),
     ];
 

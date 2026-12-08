@@ -28,6 +28,8 @@
  */
 
 import fs from 'node:fs';
+import { getKoffi, probeKoffi } from './koffi-loader';
+import { resolveNativeLib } from './native-assets';
 import path from 'node:path';
 import { env } from '../env';
 
@@ -118,8 +120,21 @@ export function probeLocal(): LocalRuntimeStatus {
 
   const root = repoRoot();
   const names = libNames();
-  const libPath = path.join(root, 'native', names.embed);
-  const ortPath = path.join(root, 'native', names.ort);
+
+  /*
+   * 原生库可能来自两处：
+   *   1. 磁盘上的 native/                （常规部署、开发、Docker）
+   *   2. 单文件可执行里嵌的              （--asset 打进 exe）
+   *
+   * 第 2 种必须先解压到真实路径才能给 C 侧的 LoadLibrary/dlopen 用——
+   * 它们不认 Bun 的 /$bunfs 虚拟路径。resolveNativeLib 负责这件事。
+   */
+  const libPath =
+    resolveNativeLib(path.join(root, 'native', names.embed), `native/${names.embed}`) ??
+    path.join(root, 'native', names.embed);
+  const ortPath =
+    resolveNativeLib(path.join(root, 'native', names.ort), `native/${names.ort}`) ??
+    path.join(root, 'native', names.ort);
 
   for (const [label, p] of [
     ['模型', modelPath],
@@ -138,6 +153,24 @@ export function probeLocal(): LocalRuntimeStatus {
             : '';
       return { available: false, reason: `${label}不存在：${p}${hint}`, modelPath, libPath, ortPath };
     }
+  }
+
+  /*
+   * 文件齐了还要确认 koffi 本身能加载。
+   *
+   * 单文件可执行形态下，.node 被 Bun 拆散嵌进 exe，
+   * koffi 的包名查找会失败——这时「文件都在但 FFI 起不来」，
+   * 报错如果不指出来，会被误判成模型问题。
+   */
+  const k = probeKoffi();
+  if (!k.available) {
+    return {
+      available: false,
+      reason: `koffi 原生模块不可用：${k.reason}`,
+      modelPath,
+      libPath,
+      ortPath,
+    };
   }
 
   return { available: true, modelPath, libPath, ortPath };
@@ -196,9 +229,18 @@ function ensureBound() {
   }
 
   try {
-    // 用 require 而不是 import：koffi 是 CJS 原生模块
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const koffi = require('koffi') as KoffiModule;
+    /*
+     * 通过 koffi-loader 拿模块，而不是直接 require('koffi')。
+     *
+     * koffi 的 JS 入口按包名找原生模块
+     * （`${__dirname}/../../../@koromix/koffi-<platform>-<arch>`），
+     * 这个布局在单文件可执行里不成立——Bun 把 .node 拆成散件嵌进 exe，
+     * 没有 @koromix/ 这层目录。loader 会退回直取原生 .node。
+     *
+     * 实测原生对象自带 lib.func()（原型上），够用；
+     * koffi 的 JS 糖只额外提供已废弃的 cdecl/stdcall 别名。
+     */
+    const koffi = getKoffi();
 
     // koffi.load() 返回的是「库句柄」，函数必须用 lib.func(签名) 显式声明类型，
     // 不能像 bun:ffi 那样直接取符号——直接取只能得到调用约定入口（cdecl/stdcall 等）。

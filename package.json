@@ -34,7 +34,8 @@
     "pack:codebook": "bun scripts/pack-codebook.ts",
     "pack:usb": "bun scripts/pack-usb.ts",
     "smoke:highlight": "bun scripts/smoke-highlight.ts",
-    "build:exe": "bun scripts/build-exe.ts"
+    "build:exe": "bun scripts/build-exe.ts",
+    "migrate:data": "bun scripts/migrate-pg-to-pglite.ts"
   },
   "trustedDependencies": [
     "@prisma/engines",
