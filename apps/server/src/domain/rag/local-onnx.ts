@@ -59,14 +59,25 @@ export interface LocalRuntimeStatus {
  * __dirname 在 dist/domain/rag/ 下，上溯四级即仓库根（编译产物与源码同构）。
  */
 function repoRoot(): string {
+  /*
+   * 候选顺序按「越可能是真实位置」排：
+   *
+   *   1. cwd 本身            单文件可执行：native/ 就在 exe 旁边
+   *                          仓库根跑脚本：同理
+   *   2. cwd 的父目录        从子目录跑
+   *   3. cwd 上溯两级        apps/server 下跑
+   *
+   * 不再用「固定上溯 N 级」——单文件形态下 cwd 是用户自己选的目录，
+   * 上溯两级会跑到无关位置（实测：从 U 盘跑时报
+   * /run/media/admin/native/libbok_embed.so，少了「Ventoy/知识之书」这段）。
+   *
+   * 判定靠「native/<本平台的库名> 在不在」，而不是猜层级。
+   */
   const probe = libNames().embed;
   const candidates = [
     process.cwd(),
     path.resolve(process.cwd(), '..'),
     path.resolve(process.cwd(), '..', '..'),
-    // __dirname: <root>/apps/server/dist/domain/rag → 上溯 4 级 = <root>/apps/server... 
-    // 再上溯两级才是真正的仓库根，但容器里 dist 直接在 apps/server 下，
-    // 故两个都候选
     path.resolve(__dirname, '..', '..', '..'),
     path.resolve(__dirname, '..', '..', '..', '..'),
   ];
@@ -74,8 +85,8 @@ function repoRoot(): string {
   for (const c of candidates) {
     if (fs.existsSync(path.join(c, 'native', probe))) return c;
   }
-  // 都不存在时返回最可能的（仓库根），让错误信息里的路径有意义
-  return path.resolve(process.cwd(), '..', '..');
+  // 都不存在时返回 cwd——让错误信息里的路径就是用户当前所在目录，好排查
+  return process.cwd();
 }
 
 /**
