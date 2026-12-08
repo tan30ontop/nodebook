@@ -20,18 +20,20 @@
   },
   "dependencies": {
     "@bok/contracts": "workspace:*",
+    "@electric-sql/pglite": "0.4.3",
     "@nestjs/common": "11.2.9",
     "@nestjs/core": "11.2.9",
     "@nestjs/platform-express": "11.2.9",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
+    "@prisma/driver-adapter-utils": "7.10.1",
     "dotenv": "^16.6.1",
     "express": "5.2.1",
+    "koffi": "3.1.1",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "zod": "^4.6.4",
-    "koffi": "3.1.1"
+    "zod": "^4.6.4"
   },
   "devDependencies": {
     "@nestjs/cli": "11.0.24",
