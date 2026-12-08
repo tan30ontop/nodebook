@@ -46,12 +46,56 @@ export interface LocalRuntimeStatus {
   ortPath?: string;
 }
 
-/** 仓库根：脚本 cwd 可能是 apps/server 或仓库根 */
+/**
+ * 仓库根。
+ *
+ * 不能只靠 process.cwd()——启动方式不同 cwd 就不同：
+ *   仓库根跑脚本      cwd = <root>
+ *   apps/server 跑     cwd = <root>/apps/server
+ *   容器里 node dist/main.js  cwd = /app/apps/server
+ *   被别处以绝对路径拉起     cwd = 任意
+ *
+ * 故按「哪些位置可能放着 native/」依次探测，而不是猜上溯层级。
+ * __dirname 在 dist/domain/rag/ 下，上溯四级即仓库根（编译产物与源码同构）。
+ */
 function repoRoot(): string {
-  const cwd = process.cwd();
-  // 从 apps/server 上溯两级；若已在根则直接用
-  if (fs.existsSync(path.join(cwd, 'native', 'libbok_embed.so'))) return cwd;
-  return path.resolve(cwd, '..', '..');
+  const probe = libNames().embed;
+  const candidates = [
+    process.cwd(),
+    path.resolve(process.cwd(), '..'),
+    path.resolve(process.cwd(), '..', '..'),
+    // __dirname: <root>/apps/server/dist/domain/rag → 上溯 4 级 = <root>/apps/server... 
+    // 再上溯两级才是真正的仓库根，但容器里 dist 直接在 apps/server 下，
+    // 故两个都候选
+    path.resolve(__dirname, '..', '..', '..'),
+    path.resolve(__dirname, '..', '..', '..', '..'),
+  ];
+
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, 'native', probe))) return c;
+  }
+  // 都不存在时返回最可能的（仓库根），让错误信息里的路径有意义
+  return path.resolve(process.cwd(), '..', '..');
+}
+
+/**
+ * 各平台的动态库文件名。
+ *
+ * Linux   libbok_embed.so    + libonnxruntime.so
+ * macOS   libbok_embed.dylib + libonnxruntime.dylib
+ * Windows bok_embed.dll      + onnxruntime.dll
+ *
+ * 注意 Windows 的 ORT 官方发行版就叫 onnxruntime.dll（无 lib 前缀）。
+ */
+export function libNames(): { embed: string; ort: string } {
+  switch (process.platform) {
+    case 'win32':
+      return { embed: 'bok_embed.dll', ort: 'onnxruntime.dll' };
+    case 'darwin':
+      return { embed: 'libbok_embed.dylib', ort: 'libonnxruntime.dylib' };
+    default:
+      return { embed: 'libbok_embed.so', ort: 'libonnxruntime.so' };
+  }
 }
 
 /** 检查本地推理能力（只查文件，不加载） */
@@ -62,8 +106,9 @@ export function probeLocal(): LocalRuntimeStatus {
   const tokPath = path.join(modelDir, 'tokenizer.json');
 
   const root = repoRoot();
-  const libPath = path.join(root, 'native', 'libbok_embed.so');
-  const ortPath = path.join(root, 'native', 'libonnxruntime.so');
+  const names = libNames();
+  const libPath = path.join(root, 'native', names.embed);
+  const ortPath = path.join(root, 'native', names.ort);
 
   for (const [label, p] of [
     ['模型', modelPath],
@@ -73,11 +118,35 @@ export function probeLocal(): LocalRuntimeStatus {
     ['ORT 运行时', ortPath],
   ] as const) {
     if (!fs.existsSync(p)) {
-      return { available: false, reason: `${label}不存在：${p}`, modelPath, libPath, ortPath };
+      // 缺库时给出该平台的构建命令，而不是让人去翻文档
+      const hint =
+        label === 'C 封装库'
+          ? `\n构建：${buildHint()}`
+          : label === 'ORT 运行时'
+            ? `\n需要该平台的 onnxruntime 动态库（Linux .so / macOS .dylib / Windows .dll），放到 native/ 目录`
+            : '';
+      return { available: false, reason: `${label}不存在：${p}${hint}`, modelPath, libPath, ortPath };
     }
   }
 
   return { available: true, modelPath, libPath, ortPath };
+}
+
+/** 本平台的 C 封装库构建命令 */
+export function buildHint(): string {
+  switch (process.platform) {
+    case 'win32':
+      return 'cl /LD /O2 bok_embed.c /Fe:bok_embed.dll  （或 x86_64-w64-mingw32-gcc -O2 -shared -o bok_embed.dll bok_embed.c）';
+    case 'darwin':
+      return 'cc -O2 -shared -fPIC -o libbok_embed.dylib src/bok_embed.c -lm';
+    default:
+      return 'gcc -O2 -shared -fPIC -o libbok_embed.so src/bok_embed.c -ldl -lm';
+  }
+}
+
+/** 本平台是否被支持（koffi 的预编译二进制覆盖 win/linux/darwin 的 x64 与 arm64） */
+export function platformSupported(): boolean {
+  return ['win32', 'linux', 'darwin'].includes(process.platform);
 }
 
 // ===== koffi 绑定 =====

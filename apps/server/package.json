@@ -14,7 +14,6 @@
     "prisma:studio": "prisma studio",
     "import:book": "bun scripts/import-book.ts",
     "backfill:embed": "bun scripts/backfill-embed.ts",
-    "smoke:embed": "bun scripts/smoke-embed.ts",
     "smoke:retrieve": "bun scripts/smoke-retrieve.ts",
     "smoke:local-embed": "bun scripts/smoke-local-embed.ts",
     "smoke:chunk": "bun scripts/smoke-chunk.ts"

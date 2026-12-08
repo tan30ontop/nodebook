@@ -34,10 +34,13 @@ services:
       DATABASE_URL: postgresql://bok:bok@postgres:5432/bok
       EMBEDDING_MODEL_DIR: /app/models
       SERVER_PORT: 3001
-      # 模型文件挂在只读卷上：23MB 且属可替换资产，不该烘进镜像
       NODE_ENV: production
     volumes:
+      # 模型与推理库挂只读卷：50MB 且属可替换资产，不该烘进镜像。
+      # 两者都必须挂——只挂 models 而漏 native 会让向量通道静默降级
+      # （local-onnx 找不到 libbok_embed.so 就当不可用，不报错）。
       - ./models:/app/models:ro
+      - ./native:/app/native:ro
     healthcheck:
       test:
         [

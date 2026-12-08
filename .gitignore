@@ -42,3 +42,15 @@ native/probe/ort_index
 native/probe/ort_dump
 native/probe/ort_run
 native/probe/bert
+
+# Windows / macOS 的原生构建产物（与 .so 同理，源码入库、产物按平台构建）
+native/bok_embed.dll
+native/libbok_embed.dylib
+native/onnxruntime.dll
+native/libonnxruntime.dylib
+*.obj
+*.exp
+*.lib
+
+# 误入的非项目文件
+*.zip

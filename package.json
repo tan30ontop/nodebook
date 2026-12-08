@@ -26,8 +26,11 @@
     "prisma:migrate": "bun run --filter server prisma:migrate",
     "import:book": "bun run --filter server import:book",
     "backfill:embed": "bun run --filter server backfill:embed",
-    "smoke:embed": "bun run --filter server smoke:embed",
-    "smoke:retrieve": "bun run --filter server smoke:retrieve"
+    "smoke:embed": "bun run --filter server smoke:local-embed",
+    "smoke:retrieve": "bun run --filter server smoke:retrieve",
+    "build:native": "bun scripts/build-native.ts",
+    "check:native": "bun scripts/build-native.ts --check",
+    "smoke:chunk": "bun run --filter server smoke:chunk"
   },
   "trustedDependencies": [
     "@prisma/engines",
