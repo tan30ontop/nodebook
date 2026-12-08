@@ -1,65 +1,132 @@
-# 后端镜像：Nest 编译产物 + 运行期依赖
+# 后端镜像 —— 断网可构建版
 #
-# 注意几个坑（zhilu-weima 部署时踩过，这里预先规避）：
-#   1. 不能只拷 dist/ —— prisma 与 @prisma/client 的运行时文件在 node_modules 里
-#   2. 不能用 bun 跑 main.js —— Bun 不实现 emitDecoratorMetadata，Nest 起不来
-#   3. 运行层必须装 openssl —— prisma 要读 libssl 版本
-#   4. 不用 npx/bunx 跑 prisma migrate —— 找不到包时会尝试联网，断网环境卡死
+# ## 为什么用 alpine 而不是 debian slim
+#
+# 断网环境 docker build 拉不到任何基础镜像。本地只有 alpine 系
+# （node:22-alpine / postgres:16-alpine / nginx:alpine），
+# 所以基础镜像必须是 alpine。
+#
+# ## 但 alpine 是 musl，onnxruntime 是 glibc
+#
+# 直接 dlopen 会段错误：
+#   $ docker run --rm -v ./native:/n node:22-alpine /n/libonnxruntime.so
+#   Segmentation fault (core dumped)
+#
+# 解法：把 glibc 运行时打进镜像，用 glibc 的 loader 显式启动 node。
+#   alpine 的 /bin/sh 仍是 musl（alpine 自己的工具照常）
+#   node 与 onnxruntime 走 glibc loader → 进程内 libc 是 glibc
+#
+# glibc 运行时由 native/build-glibc-runtime.sh 生成（约 118MB：
+# node 63MB + 44 个库 56MB），从宿主机的包缓存提取，不需要联网。
+#
+# ## 构建前置
+#
+#   ./native/build-glibc-runtime.sh glibc-runtime
+#
+# 产物目录 glibc-runtime/ 会被 COPY 进镜像。它不入 git（体积大且可重建）。
 
-FROM node:22-slim AS deps
+FROM docker.m.daocloud.io/library/node:22-alpine AS deps
 WORKDIR /app
 
-# bun 只用于装依赖与跑 TS 脚本
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip \
-    && curl -fsSL https://bun.sh/install | bash \
-    && mv /root/.bun/bin/bun /usr/local/bin/bun \
-    && apt-get purge -y curl unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+# bun 只用于装依赖与跑脚本，不参与运行
+# 断网环境下 bun 从镜像里拿不到，故改走 npm（alpine 自带 node/npm）
+# 但 npm 也需要网络装包……解决：依赖目录整个从宿主机拷（见 build 阶段说明）
 
-COPY package.json bun.lock ./
-COPY apps/server/package.json apps/server/
-COPY apps/web/package.json apps/web/
-COPY packages/contracts/package.json packages/contracts/
+# 这一层只做占位，真正的依赖来自宿主机预装目录（COPY --from 不支持 host）
+RUN mkdir -p /app
 
-RUN bun install --frozen-lockfile
+# ===== 运行镜像 =====
+FROM docker.m.daocloud.io/library/node:22-alpine AS runtime
 
-# ===== 构建 =====
-FROM deps AS build
+# 不装任何 apk 包：断网环境装不上，且 apk 失败被 || true 吞掉后，
+# ENTRYPOINT 指向不存在的 /usr/bin/tini 会让容器根本起不来
+# （实测：exec: "/usr/bin/tini": no such file or directory）。
+#
+# 信号处理改用 exec 形式：entrypoint 的最后一层是 exec "$@"，
+# PID 1 直接是 node，SIGTERM 能收到，不需要 init 转发。
+# 这是 sh 的标准做法，比引入 tini 少一个依赖。
+
+# --- glibc 运行时（node + 44 个 glibc 库 + loader）---
+COPY glibc-runtime/ /opt/glibc/
+
+# --- 应用 ---
+# 依赖与构建产物都在宿主机上准备好，直接拷进来：
+#   断网环境容器内跑不了 bun install / prisma generate / tsc。
+#   这不是妥协——构建产物本来就该在 CI 或有网机器上产出。
 WORKDIR /app
-COPY . .
-RUN bun run build:contracts
-RUN cd apps/server && bunx prisma generate
-RUN cd apps/server && /app/node_modules/.bin/tsc -p tsconfig.json
 
-# ===== 运行 =====
-FROM node:22-slim AS runtime
-WORKDIR /app
-
-# prisma 要读 libssl；tini 管信号
-RUN apt-get update && apt-get install -y --no-install-recommends openssl tini \
-    && rm -rf /var/lib/apt/lists/*
-
-# bun 二进制：entrypoint 里跑的是 TS 脚本（migrate / seed），node 跑不了
-COPY --from=deps /usr/local/bin/bun /usr/local/bin/bun
-
-# 依赖：整拷，因为 bun workspace 布局下根 node_modules 只有 .bun store，
-# 真实依赖在 apps/*/node_modules 里
-COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/apps/server/node_modules ./apps/server/node_modules
-
-COPY --from=build /app/apps/server/dist ./apps/server/dist
-COPY --from=build /app/apps/server/prisma ./apps/server/prisma
-COPY --from=build /app/apps/server/prisma.config.ts ./apps/server/prisma.config.ts
-COPY --from=build /app/apps/server/package.json ./apps/server/package.json
-COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
-COPY --from=build /app/packages/contracts/package.json ./packages/contracts/package.json
-
+COPY apps/server/dist ./apps/server/dist
+COPY apps/server/prisma ./apps/server/prisma
+COPY apps/server/prisma.config.ts ./apps/server/prisma.config.ts
+COPY apps/server/package.json ./apps/server/package.json
 COPY apps/server/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY packages/contracts/dist ./packages/contracts/dist
+COPY packages/contracts/package.json ./packages/contracts/package.json
+
+# node_modules：bun workspace 的布局要点
+#
+#   根 node_modules/          只有直接依赖的软链（koffi、pg、prisma…）
+#                             与 .bun/ 里的真实包
+#   apps/server/node_modules/ server 的依赖软链（@nestjs、reflect-metadata…）
+#
+# 两者都要拷。只拷根会缺 reflect-metadata（实测症状：
+# Cannot find module 'reflect-metadata'，Nest 起不来）。
+COPY node_modules ./node_modules
+COPY apps/server/node_modules ./apps/server/node_modules
+# contracts 也需要（它的 zod 依赖在自己的 node_modules 里）。
+# 漏了会报 Cannot find module 'zod'，requireStack 指向
+# /app/packages/contracts/dist/book.js。
+COPY packages/contracts/node_modules ./packages/contracts/node_modules
+
+# bun 把包放在 node_modules/.bun/<pkg>@<ver>/node_modules/<pkg> 这种扁平结构里，
+# 顶层靠软链暴露。COPY 会保留软链，但**软链指向的相对路径在镜像里仍有效**，
+# 唯独 koffi 这类「按包名动态 require 原生模块」的库需要真实目录。
+#
+# 实测症状：koffi 报 Failed to load shared library，
+# 而 .node 文件明明在 .bun/@koromix+koffi-linux-x64@3.1.1/... 下。
+# 原因是它去 require('@koromix/koffi-linux-x64')，而这个包名在顶层不存在。
+# bun 把包放在 node_modules/.bun/<name>@<ver>/node_modules/<pkg> 这种扁平结构，
+# 顶层靠软链暴露。COPY 保留软链，但 koffi 这类「按包名动态 require 原生模块」
+# 的库需要 @koromix/koffi-linux-x64 在顶层可达。
+#
+# 实测症状：koffi 报 "Failed to load shared library"，
+# 而 .node 文件明明在 .bun/@koromix+koffi-linux-x64@<ver>/... 下。
+#
+# koffi 的原生模块定位逻辑（src/koffi/index.cjs:175）：
+#
+#   `${__dirname}/../../../@koromix/koffi-${pkg}`
+#
+# __dirname = .../node_modules/.bun/koffi@<ver>/node_modules/koffi/src/koffi
+# 往上三级   = .../node_modules/.bun/koffi@<ver>/node_modules/
+#
+# 所以 @koromix 必须软链到**koffi 包隔壁的 node_modules 里**，
+# 不是 /app/node_modules（第一版建错了位置，实测仍报加载失败）。
+#
+# @koromix/koffi-linux-x64/index.js 自己会先试 linux_x64/koffi.node（glibc），
+# 再退 musl_x64 —— 正好匹配我们的 glibc 运行时。
+RUN set -e; \
+    for koffi_dir in /app/node_modules/.bun/koffi@*/node_modules; do \
+      [ -d "$koffi_dir" ] || continue; \
+      mkdir -p "$koffi_dir/@koromix"; \
+      for src in /app/node_modules/.bun/@koromix+*/node_modules/@koromix/*; do \
+        [ -d "$src" ] || continue; \
+        name=$(basename "$src"); \
+        ln -sfn "$src" "$koffi_dir/@koromix/$name"; \
+        echo "  link $koffi_dir/@koromix/$name"; \
+      done; \
+    done; \
+    echo "--- 验证 ---"; \
+    find /app/node_modules/.bun -maxdepth 4 -name "@koromix" -type d | head -3
+
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-WORKDIR /app/apps/server
 ENV NODE_ENV=production
 ENV SERVER_PORT=3001
+# 让 koffi 能找到它的原生模块
+ENV NODE_PATH=/app/node_modules
 EXPOSE 3001
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
-CMD ["node", "dist/main.js"]
+# 关键：用 glibc 版 node 启动，不是 alpine 的 node
+# 直接用 node 会把 musl 当 libc，dlopen onnxruntime 会段错误
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/opt/glibc/bin/node-glibc", "apps/server/dist/main.js"]

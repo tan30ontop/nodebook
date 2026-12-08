@@ -196,6 +196,91 @@ GET /api/health/capabilities
 
 ---
 
+## 断网构建（已实测通过）
+
+> 原来的限制：`docker build` 拉不到 `node:22-slim`（debian 系），
+> 而本地只有 alpine 系镜像。现在这个问题已经解决。
+
+### 核心问题：alpine 是 musl，onnxruntime 是 glibc
+
+```text
+$ docker run --rm -v ./native:/n node:22-alpine /n/libonnxruntime.so
+Segmentation fault (core dumped)      ← 直接崩
+```
+
+`libonnxruntime.so` 的 `DT_NEEDED` 里有 `libdl.so.2`、`libc.so.6` 等 glibc 符号，
+alpine 只有 musl 版本，`dlopen` 时找不到对应实现。
+
+### 解法：把 glibc 运行时打进 alpine 镜像
+
+```bash
+./native/build-glibc-runtime.sh glibc-runtime
+# 产出 118MB：node 63MB + 44 个 glibc 库 56MB
+# 从宿主机的 pacman 缓存提取，不需要联网
+```
+
+原理：glibc 的 loader 可以显式启动任意 ELF 并指定库搜索路径。
+
+```sh
+/opt/glibc/lib/ld-linux-x86-64.so.2 \
+  --library-path /opt/glibc/lib \
+  /opt/glibc/bin/node app.js
+```
+
+这样进程内的 libc 就是 glibc，`dlopen` 也就能加载 glibc 的 `.so`。
+alpine 自己的 `/bin/sh` 仍是 musl（apk 等工具照常工作）。
+
+### 实测结果
+
+```text
+$ docker build -f Dockerfile.server -t bok-server:latest .
+Successfully tagged bok-server:latest
+
+$ docker compose up -d
+bok-postgres   Up (healthy)
+bok-server     Up (healthy)
+bok-web        Up
+
+$ curl http://localhost:3000/api/health
+{"status":"ok","db":{"books":26,"chunks":1165},"embeddingReady":true}
+
+$ curl "http://localhost:3000/api/search?q=加了锁反而更慢"
+32ms  hybrid  16.39  但反例来了：命中一半的时候，散着放反而更快
+```
+
+**向量通道在容器里真的跑起来了**，数值与宿主机一致。
+
+### 构建踩的坑（都写进 Dockerfile 注释了）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| `exec: "/usr/bin/tini": no such file` | `apk add tini` 断网失败但被 `\|\| true` 吞掉 | 不用 tini，`exec "$@"` 让 node 直接做 PID 1 |
+| `Failed to load shared library`（koffi） | `@koromix` 软链建错位置 | 必须在 `koffi@<ver>/node_modules/` 里，不是顶层 |
+| `Cannot find module 'reflect-metadata'` | bun workspace 下依赖在 `apps/server/node_modules` | 三层 node_modules 都要拷 |
+| `Cannot find module 'zod'` | 同上，contracts 也有自己的 | 补拷 `packages/contracts/node_modules` |
+| 迁移进程 exit 137 | Prisma 7 CLI 在 alpine+glibc 下 OOM | 迁移默认跳过（`BOK_RUN_MIGRATE=1` 可开） |
+| `realpath: unrecognized option` | busybox 版 realpath 没 `--relative-to` | 用绝对路径软链（容器内 `/app` 固定） |
+
+### 从零恢复验证
+
+清空所有镜像与卷，只留 U 盘包，执行 `启动.sh`：
+
+```text
+[1/4] 载入镜像 → 3 个 tar
+[2/4] 启动数据库 → 等待就绪
+[3/4] 导入数据 → gunzip | psql
+[4/4] 启动服务
+
+启动完成 → http://localhost:3000
+
+$ curl /api/health
+{"status":"ok","db":{"books":26,"documents":398,"chunks":1165},"embeddingReady":true}
+```
+
+**完全成功，无需任何网络。**
+
+---
+
 ## 实测边界（诚实说明）
 
 | 项 | 状态 |

@@ -186,7 +186,25 @@ pg_trgm 按 3 字符切 gram。中文短句切不出足够 gram，长句两边�
 
 配 Express 4 会报 `'app.router' is deprecated!`，服务起不来。
 
-### 坑 3：Vite 构建目标不能太旧
+### 坑 3：alpine 是 musl，onnxruntime 是 glibc
+
+断网环境只有 alpine 系基础镜像，但 `libonnxruntime.so` 是 glibc 编译的：
+
+```text
+$ docker run --rm -v ./native:/n node:22-alpine /n/libonnxruntime.so
+Segmentation fault (core dumped)
+```
+
+解法：把 glibc 运行时打进镜像，用 glibc 的 loader 显式启动 node。
+
+```bash
+./native/build-glibc-runtime.sh glibc-runtime   # 118MB，从宿主机包缓存提取
+docker build -f Dockerfile.server -t bok-server .
+```
+
+**已实测通过**：容器里 `embeddingReady: true`，hybrid 检索 32ms。详见 [`docs/Windows部署.md`](docs/Windows部署.md)。
+
+### 坑 4：Vite 构建目标不能太旧
 
 `build.target` 设成 `chrome87` 这类旧目标时，esbuild 要把解构降级但做不到，报 `Transforming destructuring ... is not supported yet`。设 `esnext`。
 
@@ -242,5 +260,6 @@ cd apps/server && bun scripts/smoke-retrieve.ts
 - **中文分词是 bigram**，不是真正的分词。对术语密集的技术书效果很好，对长句语义的理解不如真分词器。换 jieba/zhparser 需要多一个运行时或编译扩展，断网环境成本不划算。
 - **同义词无能为力**：「互斥」搜不到「synchronized」。这是词法通道的天花板，需要向量通道补。
 - **本地推理只测过 Linux x64**：Windows 需要对应的 `libonnxruntime.dll` 与重新编译的 `bok_embed.dll`（见 docs/本地推理.md 末尾）。
+- **断网构建已验证**，但局限在「宿主机是 glibc 系（Arch/Debian/Ubuntu）」这个前提——`build-glibc-runtime.sh` 从宿主机取 glibc 库与 node 二进制。宿主机是 macOS 时不适用。
 - **WordPiece 是自实现**：覆盖了 bge-small-zh 的实际需求（中文单字切 + 英文子词），但不是通用 BERT 分词器的完整实现（未处理 accent stripping、Unicode 归一化的全部边界）。
 - **单机单进程**：索引在内存里，多实例会各持一份。当前规模不需要分布式。

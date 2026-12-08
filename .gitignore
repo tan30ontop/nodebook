@@ -54,3 +54,7 @@ native/libonnxruntime.dylib
 
 # 误入的非项目文件
 *.zip
+
+# glibc 运行时（118MB，由 native/build-glibc-runtime.sh 生成）
+# 不入库：它从宿主机的包缓存提取，可随时重建
+glibc-runtime/
