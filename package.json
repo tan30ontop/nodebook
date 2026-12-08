@@ -33,7 +33,8 @@
     "smoke:chunk": "bun run --filter server smoke:chunk",
     "pack:codebook": "bun scripts/pack-codebook.ts",
     "pack:usb": "bun scripts/pack-usb.ts",
-    "smoke:highlight": "bun scripts/smoke-highlight.ts"
+    "smoke:highlight": "bun scripts/smoke-highlight.ts",
+    "build:exe": "bun scripts/build-exe.ts"
   },
   "trustedDependencies": [
     "@prisma/engines",

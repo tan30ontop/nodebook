@@ -58,3 +58,6 @@ native/libonnxruntime.dylib
 # glibc 运行时（118MB，由 native/build-glibc-runtime.sh 生成）
 # 不入库：它从宿主机的包缓存提取，可随时重建
 glibc-runtime/
+
+# 单文件可执行产物（98MB/个，用 bun run build:exe 生成）
+dist-exe/

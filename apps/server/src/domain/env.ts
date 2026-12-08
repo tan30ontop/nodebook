@@ -4,9 +4,50 @@ import dotenv from 'dotenv';
 // 环境变量统一在仓库根 .env（单一来源，.env.example 入库）。
 dotenv.config({ path: ['../../.env', '.env'] });
 
-// 仓库根：脚本 cwd 可能是 apps/server 或仓库根，上溯两级。
-// 容器内 cwd 结构不同，此时应显式设置 EMBEDDING_MODEL_DIR。
-const repoRoot = path.resolve(process.cwd(), '../..');
+/**
+ * 找模型目录。
+ *
+ * 运行形态有四种，cwd 各不相同，靠「上溯固定层数」必然算错
+ * （裸跑单文件时 cwd 是用户自己的目录，上溯两级就跑到根了）：
+ *
+ *   仓库根跑脚本      cwd = <repo>
+ *   apps/server 跑    cwd = <repo>/apps/server
+ *   Docker 容器       cwd = /app，模型挂在 /app/models
+ *   单文件可执行       cwd = 用户放的目录，models/ 就在旁边
+ *
+ * 所以依次检查几个候选位置，第一个存在 models 子目录的即采用。
+ */
+function findModelDir(): string {
+  const explicit = process.env.EMBEDDING_MODEL_DIR?.trim();
+  if (explicit) return explicit;
+
+  const candidates = [
+    // 单文件 / Docker：models 就在工作目录旁
+    path.join(process.cwd(), 'models'),
+    // 仓库根
+    path.resolve(process.cwd(), 'models'),
+    // apps/server 下跑
+    path.resolve(process.cwd(), '..', '..', 'models'),
+  ];
+
+  // 去重后逐个检查（同一个路径可能被多次拼出来）
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    try {
+      // 用具体模型子目录判断，光有空的 models/ 不算
+      if (require('node:fs').existsSync(path.join(c, 'onnx-community', 'bge-small-zh-v1.5-ONNX'))) {
+        return c;
+      }
+    } catch {
+      // 继续
+    }
+  }
+
+  // 都不存在时返回最可能的位置，让错误信息有意义
+  return path.join(process.cwd(), 'models');
+}
 
 export const env = {
   databaseUrl: process.env.DATABASE_URL ?? 'postgresql://bok:bok@127.0.0.1:5432/bok',
@@ -19,9 +60,8 @@ export const env = {
     model: process.env.LLM_MODEL?.trim() || '',
   },
 
-  // embedding 模型目录（离线资产）；留空取仓库根 models/
-  embeddingModelDir:
-    process.env.EMBEDDING_MODEL_DIR?.trim() || path.join(repoRoot, 'models'),
+  // embedding 模型目录（离线资产）；留空则按运行形态自动探测
+  embeddingModelDir: findModelDir(),
 
   /**
    * 会话 cookie 是否带 `Secure` 标志。
