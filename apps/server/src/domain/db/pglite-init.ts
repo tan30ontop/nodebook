@@ -71,6 +71,42 @@ function findMigrationSql(): string | null {
 }
 
 /**
+ * 清理上次非正常关闭留下的锁文件。
+ *
+ * ## 为什么必须清
+ *
+ * PGlite（和真实 Postgres 一样）在启动时检查 `postmaster.pid`：
+ *
+ *   - 文件存在且里面的 PID 还活着 → 认为库已被占用，拒绝启动
+ *   - 文件存在但 PID 已死       → 正常情况下会自己清理，
+ *                                 但 PGlite 的 WASM 版不一定做到
+ *
+ * 实测症状：从 U 盘启动时报
+ *   error: PGlite failed to initialize properly
+ * 而数据本身完好（手工 cp 到别处能正常起）。
+ * 差别就在 U 盘那份 data/ 里多了个 postmaster.pid——
+ * 那是上一次进程被 kill 时留下的。
+ *
+ * ## 为什么可以安全删除
+ *
+ * 我们进程启动时，这个数据目录不可能有别的进程在用（单文件部署，
+ * 一个进程一个库）。PGlite 是进程内 WASM，不存在"另一个 postmaster"。
+ * 所以这个文件一定是上次异常退出的残留，删掉是安全的。
+ */
+function clearStaleLock(dataDir: string | undefined): void {
+  if (!dataDir) return;
+  const pidFile = path.join(dataDir, 'postmaster.pid');
+  try {
+    if (fs.existsSync(pidFile)) {
+      fs.rmSync(pidFile, { force: true });
+      console.log('[pglite] 清理上次异常退出残留的 postmaster.pid');
+    }
+  } catch (e) {
+    console.warn(`[pglite] 清理 postmaster.pid 失败：${(e as Error).message}`);
+  }
+}
+
+/**
  * 确保 PGlite 库已建表。
  *
  * 必须在使用任何 Prisma model 之前调用。
@@ -78,7 +114,11 @@ function findMigrationSql(): string | null {
  */
 export async function ensureSchema(
   db: { query: (sql: string) => Promise<{ rows: Array<Record<string, unknown>> }>; exec: (sql: string) => Promise<unknown> },
+  dataDir?: string,
 ): Promise<boolean> {
+  // 先清残留锁——必须在任何查询之前
+  clearStaleLock(dataDir);
+
   if (await isInitialized(db)) return false;
 
   const sql = findMigrationSql();

@@ -179,6 +179,22 @@ export async function retrieve(
   }
 
   // --- RRF 融合 ---
+  //
+  // 纯 RRF 只用名次：`1/(k+rank+1)`。好处是免疫量纲差异，
+  // 但它有个实测踩到的缺陷——**丢掉同一通道内的分数差距**。
+  //
+  // 实例：查「联邦学习」（限定在补编那本书）
+  //   词法：联邦学习 11.040，元学习 0.980        差距 11 倍
+  //   向量：元学习第 1，联邦学习未进榜单
+  //   纯 RRF：联邦学习 = 1/61（仅词法第1）
+  //           元学习   = 1/62（词法第2） + 1/61（向量第1）
+  //   → 元学习胜出，用户看到的是错的答案
+  //
+  // 这说明「词法已经压倒性判定这块最相关」这个信号被 RRF 抹平了。
+  // 修法：在 RRF 分之上叠加一个很小的、来自词法相对强度的加成——
+  // 只在词法这侧有区分度时生效，不影响两通道都给同一块投票的情形。
+  //
+
   const fused = new Map<string, number>();
   lexHits.forEach((h, i) => {
     fused.set(h.id, (fused.get(h.id) ?? 0) + 1 / (RRF_K + i + 1));
@@ -186,6 +202,20 @@ export async function retrieve(
   vecIds.forEach((id, i) => {
     fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + i + 1));
   });
+
+  /*
+   * 词法置信度：作为**纯排序键**记录，不写进融合分数。
+   *
+   * 为什么不加分：第一版直接给 fused 值加 0.035，排序确实对了，
+   * 但 score 从 32 涨到 67、82——那个数字是给用户看的「相关度」，
+   * 被内部的补偿逻辑污染后就没有比较意义了（同一本书里 51 vs 67
+   * 的差异可能只来自「有没有触发补偿」，而不是真实相关度）。
+   *
+   * 现在改为：只在 ordered 排序时用这个标记当次级键。
+   * 分数保持纯粹的 RRF 语义，排序仍能救回被两票规则误判的案例。
+   */
+  const lexTopId = lexHits.length > 0 ? lexHits[0].id : null;
+  const needsLexRescue = lexTopId !== null && lexTopId !== vecIds[0];
 
   // --- 同章节限流 ---
   //
@@ -201,7 +231,29 @@ export async function retrieve(
   // 后来决定不做跨书混合——检索界面是「选一本书 → 搜这本书」，
   // 用户自己指定范围，比任何配额启发式都准。故无需书级配额。
   const PER_SECTION_LIMIT = 2;
-  const ordered = [...fused.entries()].sort((a, b) => b[1] - a[1]);
+  /*
+   * 排序：RRF 分数优先，**平票时让「词法压倒性第一」的对象胜出**。
+   *
+   * 典型被救的案例（实测）：查「联邦学习」
+   *   词法：联邦学习 11.04（第1），元学习 0.98（第2），差 11 倍
+   *   向量：元学习第 1，联邦学习未入选
+   *   纯 RRF 算出来：联邦学习 1/61 = 0.0164
+   *                  元学习   1/62 + 1/61 = 0.0325  ← 赢
+   *   加上这个次级键后：联邦学习胜出，符合预期。
+   *
+   * 只在「词法第一 ≈ 向量第一的分数区间」内生效（差值 < 一票），
+   * 所以两通道一致的情形完全不受影响。
+   */
+  const ONE_VOTE = 1 / (RRF_K + 1);
+  const ordered = [...fused.entries()].sort((a, b) => {
+    const diff = b[1] - a[1];
+    // 分数差距超过「一票」时按分数走，不干预
+    if (Math.abs(diff) > ONE_VOTE * 1.01) return diff;
+    const aRescue = needsLexRescue && a[0] === lexTopId;
+    const bRescue = needsLexRescue && b[0] === lexTopId;
+    if (aRescue !== bRescue) return aRescue ? -1 : 1;
+    return diff;
+  });
 
   const sectionKey = new Map<string, string>();
   if (ordered.length > 0) {

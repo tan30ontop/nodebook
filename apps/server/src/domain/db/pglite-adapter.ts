@@ -47,6 +47,7 @@
  * 并串行化——因为 PGlite 是单连接，同一时刻只能有一个事务。
  */
 
+import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { ensureSchema } from './pglite-init';
 import {
@@ -216,6 +217,66 @@ interface PGliteResult {
   affectedRows?: number;
 }
 
+// ===== 进程级 PGlite 单例 =====
+//
+// 为什么必须是进程级而不是 factory 实例级：
+//
+// Prisma 7 的 Client 内部会多次调用 `adapter.connect()`（实测调用栈里
+// connect 出现两次）。factory.connect() 每次都 new 一个适配器实例，
+// 于是实例级的单飞挡不住——两个适配器各自 PGlite.create()，
+// 第二个撞 `PGlite single mode already running`。
+//
+// PGlite 是单实例的 WASM（一个进程只能有一个 PGlite 在跑），
+// 所以这里用模块级变量，天然跨实例共享。
+
+let globalDb: PGlite | null = null;
+let globalDbPromise: Promise<PGlite> | null = null;
+let globalDbDir: string | null = null;
+
+// ===== 单文件形态下的 wasm 资源注入 =====
+
+/**
+ * 把 PGlite 的 wasm/data 资源准备好，供构造器使用。
+ *
+ * 只在「单文件可执行」形态下才需要——那时 PGlite 靠 import.meta.url
+ * 找不到同目录的资源文件。常规部署（node_modules 完整）返回空对象，
+ * 让 PGlite 自己找。
+ *
+ * 返回的选项直接展开进 PGlite.create()。
+ */
+async function loadPGliteAssets(): Promise<Record<string, unknown>> {
+  // 只有单文件形态才处理
+  const B = globalThis as unknown as { Bun?: { embeddedFiles?: unknown[] } };
+  const embedded = B.Bun?.embeddedFiles;
+  if (!Array.isArray(embedded) || embedded.length === 0) return {};
+
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { materializePGliteAssets } = require('../rag/native-assets') as typeof import('../rag/native-assets');
+
+  const dir = materializePGliteAssets();
+  if (!dir) {
+    // 资源没嵌进来 —— 给出能指导排查的信息，而不是让 PGlite 报乱码路径
+    console.error('[pglite] 嵌入的 wasm 资源缺失，请检查打包时是否带了 --asset pglite');
+    return {};
+  }
+
+  try {
+    // 三个文件都读成 Buffer / WebAssembly.Module
+    const dataBuf = readFileSync(`${dir}/pglite.data`);
+    const wasmBuf = readFileSync(`${dir}/pglite.wasm`);
+    const initdbBuf = readFileSync(`${dir}/initdb.wasm`);
+
+    return {
+      fsBundle: new Blob([dataBuf]),
+      pgliteWasmModule: await WebAssembly.compile(wasmBuf),
+      initdbWasmModule: await WebAssembly.compile(initdbBuf),
+    };
+  } catch (e) {
+    console.error(`[pglite] 加载 wasm 资源失败：${(e as Error).message}`);
+    return {};
+  }
+}
+
 // ===== 适配器实现 =====
 
 export interface PGliteAdapterOptions {
@@ -324,18 +385,61 @@ export class PGliteAdapterFactory {
   readonly provider = 'postgres' as const;
   readonly adapterName = '@bok/pglite-adapter';
 
-  private db: PGlite | null = null;
-
   constructor(private readonly options: PGliteAdapterOptions = {}) {}
 
-  /** 惰性创建 PGlite 实例（首次 connect 时才起 WASM） */
+  /** 惰性创建 PGlite 实例（进程级单例） */
   private async ensureDb(): Promise<PGlite> {
-    if (this.db) return this.db;
+    const wantDir = this.options.dataDir ?? '';
 
-    this.db = await PGlite.create({
+    // 已有实例且目录一致 → 复用
+    if (globalDb && globalDbDir === wantDir) return globalDb;
+
+    // 已有实例但目录不同 → 这是逻辑错误（一个进程只能有一个 PGlite）
+    if (globalDb && globalDbDir !== wantDir) {
+      console.warn(
+        `[pglite] 已有实例在 ${globalDbDir}，请求的是 ${wantDir}；` +
+          `一个进程只能有一个 PGlite，复用已有实例`,
+      );
+      return globalDb;
+    }
+
+    // 正在创建 → 共享同一个 promise
+    if (globalDbPromise) return globalDbPromise;
+
+    globalDbPromise = this.createDb();
+    try {
+      globalDb = await globalDbPromise;
+      globalDbDir = wantDir;
+      return globalDb;
+    } finally {
+      globalDbPromise = null;
+    }
+  }
+
+  /** 真正的创建逻辑，只会被执行一次 */
+  private async createDb(): Promise<PGlite> {
+
+    /*
+     * 单文件可执行形态下，PGlite 自己找不到 wasm/data。
+     *
+     * 它内部用 `new URL('./pglite.data', import.meta.url)` 定位，
+     * 而打包后 import.meta.url 指向 exe 里的虚拟路径，那里没有这些文件。
+     * Windows 上的报错长这样（路径被拼成相对盘符的乱码）：
+     *
+     *   ENOENT: no such file or directory, open
+     *   'B:/~BUN/root/bok-server-win-x64.exe\0.4.3/.../pglite.data'
+     *
+     * 解法：启动时把三个资源解压到磁盘，再用构造选项显式传进去。
+     * 文件已存在于原生 dist/ 时（开发、Docker），不传这些选项，
+     * 让 PGlite 按它自己的方式找即可。
+     */
+    const assetOpts = await loadPGliteAssets();
+
+    const db = await PGlite.create({
       dataDir: this.options.dataDir,
       // 只读模式下 PGlite 会跳过 initdb，要求目录里已有数据库
       ...(this.options.readOnly ? { readOnly: true } : {}),
+      ...assetOpts,
     } as never);
 
     /*
@@ -349,13 +453,13 @@ export class PGliteAdapterFactory {
      * 只读模式跳过：那时库应该已有表，且 PGlite 也不允许写。
      */
     if (!this.options.readOnly) {
-      const created = await ensureSchema(this.db as never);
+      const created = await ensureSchema(db as never, this.options.dataDir);
       if (created) {
         console.log('[pglite] 首次启动，已建表');
       }
     }
 
-    return this.db;
+    return db;
   }
 
   async connect(): Promise<PGliteAdapter> {

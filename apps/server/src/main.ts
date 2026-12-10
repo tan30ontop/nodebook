@@ -156,11 +156,28 @@ function findWebRoot(): string | null {
   if (embedded && embedded.length > 0) {
     const hasIndex = embedded.some((f) => f.name === 'dist/index.html' || f.name.endsWith('/index.html'));
     if (hasIndex) {
-      const root = '/$bunfs/root' + (embedded.some((f) => f.name === 'dist/index.html') ? '/dist' : '');
-      try {
-        if (fs.existsSync(path.join(root, 'index.html'))) return root;
-      } catch {
-        // 落到磁盘探测
+      /*
+       * 虚拟根**不能用写死的字符串**。
+       *
+       * Bun 单文件的虚拟根各平台不同：
+       *   Linux    /$bunfs/root
+       *   Windows  B:/~BUN/root
+       *
+       * 第一版写死 /$bunfs/root，Linux 正常，Windows 上拼出的路径
+       * 被当成相对盘符路径，结果「未找到前端产物」→ 根路径 404。
+       *
+       * 可靠来源是 Bun.main —— 它返回可执行文件自身的虚拟路径
+       * （实测 Linux 下是 /$bunfs/root/<exe名>），取 dirname 即虚拟根。
+       * 之所以不用 import.meta.dir：tsconfig 是 commonjs，编译不过。
+       */
+      const base = virtualRoot();
+      if (base) {
+        const root = base + (embedded.some((f) => f.name === 'dist/index.html') ? '/dist' : '');
+        try {
+          if (fs.existsSync(path.join(root, 'index.html'))) return root;
+        } catch {
+          // 落到磁盘探测
+        }
       }
     }
   }
@@ -181,6 +198,27 @@ function findWebRoot(): string | null {
     }
   }
   return null;
+}
+
+/**
+ * 单文件可执行的虚拟根目录。
+ *
+ * Bun.main 返回可执行文件自身的虚拟路径：
+ *   Linux    /$bunfs/root/bok-server-linux-x64
+ *   Windows  B:/~BUN/root/bok-server-win-x64.exe
+ *
+ * 取 dirname 就是虚拟根。不是单文件形态时返回空串。
+ */
+function virtualRoot(): string {
+  const B = globalThis as unknown as { Bun?: { main?: string; embeddedFiles?: unknown[] } };
+  if (!Array.isArray(B.Bun?.embeddedFiles) || (B.Bun!.embeddedFiles?.length ?? 0) === 0) {
+    return '';
+  }
+  const main = B.Bun?.main;
+  if (!main) return '';
+  // 两种情况都用 / 分隔（Windows 的虚拟路径也是正斜杠）
+  const i = main.lastIndexOf('/');
+  return i > 0 ? main.slice(0, i) : '';
 }
 
 /** 按扩展名给 Content-Type。只列前端产物里会出现的类型。 */

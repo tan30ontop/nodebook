@@ -61,6 +61,21 @@ export interface LexicalDoc {
 export interface LexicalHit {
   id: string;
   score: number;
+  /**
+   * 命中的查询词里，最罕见那个的 IDF。
+   *
+   * 作用：作为**次级排序键**，解决 BM25 平局问题。
+   *
+   * 实测问题：查「联邦学习是什么」，切出的 token 是
+   * 联邦 / 邦学 / 学习 / 是什 / 什么。其中「学习」在本书多节出现（df 高、idf 低），
+   * 而「联邦」只在一节出现（df=1、idf 高）。BM25 总分几乎相同（32.5 vs 32.3），
+   * 靠顺序取就命中了「元学习」而不是「联邦学习」。
+   *
+   * 这个字段让「含罕见词的文档」在平分时优先——因为罕见词才是用户真正的意图。
+   * 姓 dbqa 项目（gitee BADHOU/dbqa）commit 8fa886d 的做法：
+   * 「增加 IDF 次级排序：df 越低权重越高，仅对同分项生效」。
+   */
+  info: number;
 }
 
 /** 标题重复次数：标题命中比正文命中更相关 */
@@ -228,6 +243,8 @@ export function lexicalSearch(
     const tf = tfs[i];
     const dl = lengths[i];
     let score = 0;
+    // 命中的查询词里最罕见的那个的 IDF（次级排序用，见 LexicalHit.info）
+    let maxIdf = 0;
 
     for (const w of queryTokens) {
       const f = tf.get(w);
@@ -235,16 +252,33 @@ export function lexicalSearch(
       const dfw = df.get(w) ?? 0;
       // BM25 的 idf：低频词权重高（「synchronized」比「索引」更值钱）
       const idf = Math.log(1 + (N - dfw + 0.5) / (dfw + 0.5));
+      if (idf > maxIdf) maxIdf = idf;
       score += (idf * f * (K1 + 1)) / (f + K1 * (1 - B + (B * dl) / avgdl));
     }
 
     if (score <= 0) continue;
     if (isNavigation(d)) score *= NAV_PENALTY;
 
-    scored.push({ id: d.id, score });
+    scored.push({ id: d.id, score, info: maxIdf });
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  /*
+   * 排序：分数优先，**平分时按 info（最罕见词的 IDF）降序**。
+   *
+   * 为什么要次级键：BM25 的分数是浮点，但语义相近的文档很容易落在
+   * 极窄的区间里（实测 32.5 vs 32.3），此时「谁排前面」完全由原数组顺序决定，
+   * 而原数组是数据库返回顺序——与相关性无关。
+   *
+   * 用 info 而不是继续细算分数，是因为 info 直接表达「用户问的那个罕见词
+   * 在不在这一块里」，比浮点尾数更可靠。
+   *
+   * 阈值 1e-6：BM25 分数的实际差异远大于此，只有真正的平分才会走到 info 比较。
+   */
+  scored.sort((a, b) => {
+    const d = b.score - a.score;
+    if (Math.abs(d) > 1e-6) return d;
+    return b.info - a.info;
+  });
   return scored.slice(0, topK);
 }
 
@@ -287,9 +321,19 @@ function substringSearch(
 
     let score = count * (inTitle ? 3 : 1);
     if (isNavigation(d)) score *= NAV_PENALTY;
-    out.push({ id: d.id, score });
+
+    /*
+     * 短查询没有 idf 可用（只查一个字时 df 恒为全体），
+     * 故用「标题是否命中」当信息量信号——它恰好也是短查询最可靠的判据：
+     * 问「锁」时，标题就叫「synchronized 到底锁什么」的那节才是正解。
+     */
+    out.push({ id: d.id, score, info: inTitle ? 1 : 0 });
   }
 
-  out.sort((a, b) => b.score - a.score);
+  out.sort((a, b) => {
+    const dv = b.score - a.score;
+    if (Math.abs(dv) > 1e-6) return dv;
+    return b.info - a.info;
+  });
   return out.slice(0, topK);
 }

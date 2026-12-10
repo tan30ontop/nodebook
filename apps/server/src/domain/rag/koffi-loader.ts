@@ -37,6 +37,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { materialize, embeddedNames } from './native-assets';
 
 /** koffi 最小接口面 */
 export interface KoffiLib {
@@ -105,6 +106,23 @@ function candidatePaths(): string[] {
   for (const r of rels) {
     out.push(path.join(process.cwd(), 'native', 'koffi', path.basename(r)));
     out.push(path.join(__dirname, '..', '..', '..', 'native', 'koffi', path.basename(r)));
+  }
+
+  /*
+   * 4. 单文件可执行里嵌入的 koffi.node。
+   *
+   * 打包时用 `--asset native/koffi-win32`，解出的嵌入名是
+   * `koffi-win32/koffi.node`（--asset 只保留最后一段目录名）。
+   * 但 Bun **不会**自动帮我们解压它——只有 `require('<虚拟路径>.node')`
+   * 才触发 Bun 的解压逻辑，而那条路会因路径拼法在 Windows 上失败。
+   *
+   * 故这里主动把它落盘到缓存目录，再用真实路径 require。
+   */
+  for (const name of embeddedNames()) {
+    if (name.endsWith('koffi.node')) {
+      const real = materialize(name);
+      if (real) out.unshift(real); // 优先级最高：这是打包进来的正主
+    }
   }
 
   return out;

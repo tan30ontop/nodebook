@@ -5,6 +5,15 @@
  *   bun scripts/build-exe.ts                 按当前平台
  *   bun scripts/build-exe.ts --target win    指定平台
  *   bun scripts/build-exe.ts --all           三个平台都打
+ *   bun scripts/build-exe.ts --outdir DIR    指定产物目录（默认 ./dist-exe）
+ *
+ * ## 为什么不许输出到 /tmp
+ *
+ * 很多发行版（含 Arch）把 /tmp 挂成 tmpfs——**它是内存，不是硬盘**。
+ * 往 /tmp 写 1GB 构建产物，就真吃掉 1GB RAM，而且重启即消失，
+ * 下次构建还得重新吃一遍。本脚本检测到输出目录落在 tmpfs 上会直接报错，
+ * 要放别处请用 --outdir 或环境变量 BOK_OUT_DIR。
+ * 放行：BOK_ALLOW_TMPFS=1
  *
  * ## 产物含什么
  *
@@ -42,7 +51,8 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const SERVER = path.join(ROOT, 'apps', 'server');
 const WEB_DIST = path.join(ROOT, 'apps', 'web', 'dist');
-const OUT_DIR = path.join(ROOT, 'dist-exe');
+/** 默认输出目录；运行时可用 --outdir / BOK_OUT_DIR 覆盖 */
+const DEFAULT_OUT_DIR = path.join(ROOT, 'dist-exe');
 
 /** Nest 的可选依赖：项目没装，但打包器会试图解析 */
 const EXTERNALS = [
@@ -81,14 +91,15 @@ const TARGETS: Record<string, Target> = {
     outfile: 'bok-server-linux-x64',
     label: 'Linux x64',
     // Linux 版靠外置 native/ 目录（.so 有 26MB，嵌进 exe 反而累赘）
-    nativeAssets: [],
+    // 但 pglite 的 wasm 必须嵌——那是数据库本体，不能要求用户单独放
+    nativeAssets: ['assets/pglite'],
   },
   win: {
     bunTarget: 'bun-windows-x64',
     outfile: 'bok-server-win-x64.exe',
     label: 'Windows x64',
     // Windows 上没有外置 native/ 也应当能用 → 把 dll 与 koffi 嵌进去
-    nativeAssets: ['native/onnxruntime.dll', 'native/koffi-win32'],
+    nativeAssets: ['native/onnxruntime.dll', 'native/koffi-win32', 'assets/pglite'],
   },
   mac: {
     bunTarget: 'bun-darwin-x64',
@@ -105,18 +116,103 @@ const TARGETS: Record<string, Target> = {
 };
 
 function parseArgs(argv: string[]) {
-  const out = { targets: [] as string[], all: false, skipWeb: false };
+  const out = { targets: [] as string[], all: false, skipWeb: false, outDir: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--target') out.targets.push(argv[++i]);
     else if (a === '--all') out.all = true;
     else if (a === '--skip-web') out.skipWeb = true;
+    else if (a === '--outdir') out.outDir = argv[++i] ?? '';
+    else if (a === '-h' || a === '--help') {
+      console.log(`用法：bun scripts/build-exe.ts [选项]
+
+  --target <linux|win|mac|mac-arm>   指定目标平台（可重复）
+  --all                              打 linux + win
+  --skip-web                         跳过前端构建
+  --outdir <DIR>                     产物目录（默认 ./dist-exe）
+
+  环境变量：
+  BOK_OUT_DIR      同 --outdir
+  BOK_ALLOW_TMPFS  设为 1 时允许输出到 tmpfs（不推荐）`);
+      process.exit(0);
+    }
   }
   if (out.all) out.targets = ['linux', 'win'];
   if (out.targets.length === 0) {
     out.targets = [process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : 'linux'];
   }
   return out;
+}
+
+/**
+ * 判断某个路径是否落在 tmpfs（内存）上。
+ *
+ * 做法：读 /proc/mounts，找**最长前缀匹配**的挂载点。
+ * 不能只比字符串开头——`/tmp` 和 `/tmpfoo` 是两回事。
+ *
+ * 非 Linux 平台直接返回 false（macOS 的 /tmp 在 APFS 上）。
+ */
+let mountCache: Array<{ mountPoint: string; fstype: string }> | null = null;
+
+function isOnTmpfs(target: string): { onTmpfs: boolean; mountPoint?: string } {
+  if (process.platform !== 'linux') return { onTmpfs: false };
+
+  if (mountCache === null) {
+    mountCache = [];
+    try {
+      for (const line of fs.readFileSync('/proc/mounts', 'utf8').split('\n')) {
+        const [device, mountPoint, fstype] = line.split(' ');
+        if (!mountPoint) continue;
+        // /proc/mounts 里的空格与制表符是八进制转义
+        const decoded = mountPoint.replace(/\\040/g, ' ').replace(/\\011/g, '\t');
+        mountCache.push({ mountPoint: decoded, fstype: fstype ?? '' });
+      }
+    } catch {
+      return { onTmpfs: false }; // 读不到就不拦，别让脚本因检测失败而挂掉
+    }
+  }
+
+  // 解析真实路径。
+  // 目标可能还不存在（构建前目录没建），这时不能直接 realpathSync，
+  // 否则符号链接 `~/tmplink -> /tmp` + `--outdir tmplink/out` 会漏检。
+  // 做法：向上找到第一个真实存在的祖先，解析它，再把剩余段接回去。
+  const resolved = resolveRealShallow(target);
+
+  let best: { mountPoint: string; fstype: string } | null = null;
+  for (const m of mountCache) {
+    const mp = m.mountPoint;
+    const hit = mp === '/' || resolved === mp || resolved.startsWith(mp.endsWith('/') ? mp : mp + '/');
+    if (hit && (best === null || mp.length > best.mountPoint.length)) best = m;
+  }
+
+  const onTmpfs = best?.fstype === 'tmpfs';
+  return { onTmpfs, mountPoint: best?.mountPoint };
+}
+
+/**
+ * 解析路径的真实位置，允许末尾若干段尚不存在。
+ * 逐级向上找第一个存在的祖先做 realpathSync，再接回剩余部分。
+ */
+function resolveRealShallow(target: string): string {
+  const abs = path.resolve(target);
+  const rest: string[] = [];
+  let cur = abs;
+
+  for (;;) {
+    if (fs.existsSync(cur)) {
+      let real: string;
+      try {
+        real = fs.realpathSync(cur);
+      } catch {
+        real = cur;
+      }
+      return rest.length ? path.join(real, ...rest.reverse()) : real;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs; // 到了根还是不存在，退回原值
+    rest.push(path.basename(cur));
+    cur = parent;
+  }
 }
 
 function run(cmd: string, args: string[], cwd = ROOT) {
@@ -131,7 +227,35 @@ function human(bytes: number): string {
 function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  // 输出目录：--outdir > BOK_OUT_DIR > ./dist-exe
+  const rawOutDir = args.outDir || process.env.BOK_OUT_DIR || '';
+  const OUT_DIR = rawOutDir ? path.resolve(ROOT, rawOutDir) : DEFAULT_OUT_DIR;
+
   console.log('=== 单文件可执行 ===\n');
+
+  // 0. 拦住 tmpfs —— 那儿是内存，写构建产物等于吃 RAM
+  const check = isOnTmpfs(OUT_DIR);
+  if (check.onTmpfs && process.env.BOK_ALLOW_TMPFS !== '1') {
+    console.error(
+      [
+        '',
+        `✗ 输出目录在 tmpfs（内存）上：`,
+        `    目录    ${OUT_DIR}`,
+        `    挂载点  ${check.mountPoint}  (tmpfs)`,
+        '',
+        '  往这里写构建产物 = 直接消耗内存，且重启即丢失。',
+        '',
+        '  改法（任选）：',
+        '    bun scripts/build-exe.ts --outdir ~/build/bok',
+        '    BOK_OUT_DIR=~/build/bok bun scripts/build-exe.ts',
+        '',
+        '  确实要放 /tmp：BOK_ALLOW_TMPFS=1 bun scripts/build-exe.ts',
+        '',
+      ].join('\n'),
+    );
+    process.exit(1);
+  }
+  console.log(`产物目录：${path.relative(ROOT, OUT_DIR) || OUT_DIR}\n`);
 
   // 1. 构建前端
   if (!args.skipWeb) {
@@ -189,8 +313,16 @@ function main() {
       `--target=${t.bunTarget}`,
       '--outfile',
       outfile,
-      // 前端静态文件：--asset 会保留 `dist/` 这一层，
-      // 运行时从 /$bunfs/root/dist/ 读（见 main.ts 的 findWebRoot）
+      /*
+       * --asset 会保留源目录名，所以：
+       *   apps/web/dist     → 解出到 <虚拟根>/dist/
+       *   assets/pglite     → 解出到 <虚拟根>/assets/pglite/
+       *   native/koffi-win32 → 解出到 <虚拟根>/native/koffi-win32/
+       *
+       * 读取端必须用这套相对名。虚拟根各平台不同
+       * （Linux /$bunfs/root，Windows B:/~BUN/root），
+       * 故统一从 Bun.main 取，不写死。
+       */
       ...assets.flatMap((a) => ['--asset', a]),
       ...EXTERNALS.flatMap((e) => ['--external', e]),
     ];
